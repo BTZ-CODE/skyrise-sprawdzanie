@@ -1,0 +1,238 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::{self, File};
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+
+use crate::collector::jars;
+use crate::platform::linux::process;
+use crate::schema::{LinuxFdEntry, LinuxForeignMemOpener};
+
+const STANDARD_LIB_PREFIXES: &[&str] = &[
+    "/usr/lib/",
+    "/usr/lib64/",
+    "/lib/",
+    "/lib64/",
+    "/usr/local/lib/",
+];
+
+pub fn inspect_process_fds(
+    pid: u32,
+    process_start_utc: Option<DateTime<Utc>>,
+) -> Vec<LinuxFdEntry> {
+    let fd_dir = Path::new("/proc").join(pid.to_string()).join("fd");
+    let Ok(entries) = fs::read_dir(&fd_dir) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let Some(fd) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let fd_path = entry.path();
+        let Ok(target_path) = fs::read_link(&fd_path) else {
+            continue;
+        };
+        let target = target_path.to_string_lossy().into_owned();
+
+        let is_deleted = target.ends_with(" (deleted)");
+        let is_shm_or_memfd = target.contains("/dev/shm/")
+            || target.starts_with("memfd:")
+            || target.starts_with("/memfd:");
+
+        if !is_deleted && !is_shm_or_memfd {
+            continue;
+        }
+
+        let mut deleted_jar_info = None;
+        if is_deleted {
+            let clean_target = target.trim_end_matches(" (deleted)");
+            if clean_target.to_ascii_lowercase().ends_with(".jar") {
+                // Sprawdzamy metadata().is_file() przed open(), żeby nigdy nie zawisnąć na FIFO/pipe.
+                if fs::metadata(&fd_path).is_ok_and(|m| m.is_file())
+                    && let Ok(file) = File::open(&fd_path)
+                {
+                    let file_name = Path::new(clean_target)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("deleted.jar")
+                        .to_string();
+                    deleted_jar_info = jars::inspect_jar_from_file(
+                        file,
+                        target.clone(),
+                        file_name,
+                        process_start_utc,
+                    )
+                    .ok();
+                }
+            }
+        }
+
+        out.push(LinuxFdEntry {
+            fd,
+            target,
+            is_deleted,
+            is_shm_or_memfd,
+            deleted_jar_info,
+        });
+    }
+
+    out.sort_by_key(|e| e.fd);
+    out
+}
+
+pub fn inspect_process_maps(pid: u32, jre_root: Option<&str>) -> Vec<String> {
+    let maps_path = Path::new("/proc").join(pid.to_string()).join("maps");
+    let Ok(content) = fs::read_to_string(maps_path) else {
+        return Vec::new();
+    };
+    parse_unusual_maps(&content, jre_root)
+}
+
+pub fn parse_unusual_maps(content: &str, jre_root: Option<&str>) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    let jre_prefix = jre_root.map(|r| {
+        if r.ends_with('/') {
+            r.to_string()
+        } else {
+            format!("{r}/")
+        }
+    });
+
+    for line in content.lines() {
+        let mut parts = line.splitn(6, char::is_whitespace);
+        let _addr = parts.next();
+        let _perms = parts.next();
+        let _offset = parts.next();
+        let _dev = parts.next();
+        let _inode = parts.next();
+        let Some(rest) = parts.next() else {
+            continue;
+        };
+        let path = rest.trim();
+        if path.is_empty() || path.starts_with('[') {
+            continue;
+        }
+
+        let is_deleted = path.ends_with("(deleted)");
+        let is_temp_or_mem = path.contains("/dev/shm/")
+            || path.starts_with("/tmp/")
+            || path.starts_with("memfd:")
+            || path.starts_with("/memfd:");
+
+        let is_so = path.contains(".so");
+        let is_std_lib = STANDARD_LIB_PREFIXES.iter().any(|p| path.starts_with(p));
+        let is_jre = jre_prefix
+            .as_deref()
+            .is_some_and(|pref| path.starts_with(pref));
+
+        if is_deleted || is_temp_or_mem || (is_so && !is_std_lib && !is_jre) {
+            found.insert(path.to_string());
+        }
+    }
+
+    found.into_iter().collect()
+}
+
+pub fn find_foreign_mem_openers(
+    java_pids: &HashSet<u32>,
+) -> HashMap<u32, Vec<LinuxForeignMemOpener>> {
+    let mut result: HashMap<u32, Vec<LinuxForeignMemOpener>> = HashMap::new();
+    if java_pids.is_empty() {
+        return result;
+    }
+
+    let targets: HashMap<String, u32> = java_pids
+        .iter()
+        .map(|&pid| (format!("/proc/{pid}/mem"), pid))
+        .collect();
+
+    let self_pid = std::process::id();
+    let Ok(proc_entries) = fs::read_dir("/proc") else {
+        return result;
+    };
+
+    for entry in proc_entries.flatten() {
+        let Some(other_pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if other_pid == self_pid || java_pids.contains(&other_pid) {
+            continue;
+        }
+
+        let fd_dir = entry.path().join("fd");
+        let Ok(fds) = fs::read_dir(fd_dir) else {
+            continue;
+        };
+
+        let mut cached_cmd: Option<Option<String>> = None;
+        for fd_entry in fds.flatten() {
+            let Some(fd) = fd_entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(link) = fs::read_link(fd_entry.path()) else {
+                continue;
+            };
+            let link_str = link.to_string_lossy();
+            if let Some(&target_mc_pid) = targets.get(link_str.as_ref()) {
+                let cmd = cached_cmd
+                    .get_or_insert_with(|| process::read_cmdline_redacted(other_pid))
+                    .clone();
+                result
+                    .entry(target_mc_pid)
+                    .or_default()
+                    .push(LinuxForeignMemOpener {
+                        source_pid: other_pid,
+                        source_cmdline_redacted: cmd,
+                        fd,
+                    });
+            }
+        }
+    }
+
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_unusual_maps_excluding_system_and_jre() {
+        let sample = concat!(
+            "7f0001000000-7f0001050000 r-xp 00000000 08:01 100 /usr/lib/libc.so.6\n",
+            "7f0002000000-7f0002050000 r-xp 00000000 08:01 101 /opt/jre21/lib/server/libjvm.so\n",
+            "7f0003000000-7f0003050000 r-xp 00000000 08:01 102 /tmp/injected.so\n",
+            "7f0004000000-7f0004050000 r-xp 00000000 08:01 103 /home/user/.cache/mod_hook.so (deleted)\n",
+            "7f0005000000-7f0005050000 rw-s 00000000 00:05 104 /dev/shm/payload\n",
+            "7f0006000000-7f0006050000 r-xp 00000000 00:01 105 /memfd:agent (deleted)\n",
+            "7f0007000000-7f0007050000 rw-p 00000000 00:00 0   [heap]\n",
+            "7f0008000000-7f0008050000 r-xp 00000000 08:01 106 /home/user/custom/native_cheat.so\n"
+        );
+
+        let res = parse_unusual_maps(sample, Some("/opt/jre21"));
+        assert_eq!(
+            res,
+            vec![
+                "/dev/shm/payload",
+                "/home/user/.cache/mod_hook.so (deleted)",
+                "/home/user/custom/native_cheat.so",
+                "/memfd:agent (deleted)",
+                "/tmp/injected.so",
+            ]
+        );
+    }
+}

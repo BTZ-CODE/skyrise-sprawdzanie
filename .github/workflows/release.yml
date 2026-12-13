@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: skyrise-sprawdzanie.exe
+            asset_name: skyrise-sprawdzanie-windows-x86_64.exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            bin_name: skyrise-sprawdzanie
+            asset_name: skyrise-sprawdzanie-linux-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install musl toolchain
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools cmake
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build Windows static binary
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+          MC_TRIAGE_API_URL: ${{ vars.MC_TRIAGE_API_URL }}
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin_name }}" "${{ matrix.asset_name }}"
+
+      - name: Build Linux static musl binary
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          MC_TRIAGE_API_URL: ${{ vars.MC_TRIAGE_API_URL }}
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "${{ matrix.asset_name }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_name }}
+          path: ${{ matrix.asset_name }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: sha256sum skyrise-sprawdzanie-* > SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/skyrise-sprawdzanie-*"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/skyrise-sprawdzanie-*
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

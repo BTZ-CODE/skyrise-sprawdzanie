@@ -1,0 +1,498 @@
+use std::collections::{BTreeSet, HashSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::{Duration, Instant, SystemTime};
+
+use chrono::{DateTime, Local, NaiveDate, NaiveTime, TimeZone, Utc};
+use flate2::read::GzDecoder;
+use regex::Regex;
+
+use crate::privacy;
+use crate::schema::{LogEventType, LogTimelineEvent, SessionHistorySection};
+
+const MAX_SEARCH_DEPTH: usize = 4;
+const SEARCH_BUDGET: Duration = Duration::from_secs(2);
+const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TIMELINE_EVENTS: usize = 1000;
+
+const SKIP_DIRS: &[&str] = &[
+    "assets",
+    "libraries",
+    "versions",
+    "saves",
+    "resourcepacks",
+    "shaderpacks",
+    "mods",
+    "natives",
+    "runtime",
+    "jre",
+    "crash-reports",
+    "screenshots",
+    "cache",
+    "webcache",
+    "gpu_cache",
+    "code cache",
+    "node_modules",
+    ".git",
+];
+
+static TIME_PREFIX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\[(\d{2}:\d{2}:\d{2})\]").unwrap());
+
+static SETTING_USER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"Setting user:\s*([A-Za-z0-9_]{1,32})\b").unwrap());
+
+static CONNECTING_TO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)Connecting to\s+((?:localhost|\[[0-9a-f:]+\]|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)\.?)(?:,\s*|:)(\d{1,5})\b",
+    )
+    .unwrap()
+});
+
+static GZ_DATE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\d{4}-\d{2}-\d{2})-.*\.log\.gz$").unwrap());
+
+pub fn collect_session_history(extra_game_dirs: &[PathBuf]) -> SessionHistorySection {
+    let today = Local::now().date_naive();
+    let deadline = Instant::now() + SEARCH_BUDGET;
+
+    let mut roots: Vec<(String, PathBuf)> = extra_game_dirs
+        .iter()
+        .map(|p| ("active_game_dir".to_string(), p.clone()))
+        .collect();
+    roots.extend(known_launcher_roots());
+
+    collect_from_roots(&roots, today, deadline)
+}
+
+pub fn collect_from_roots(
+    roots: &[(String, PathBuf)],
+    today: NaiveDate,
+    deadline: Instant,
+) -> SessionHistorySection {
+    let mut detected_launchers = BTreeSet::new();
+    let mut observed_nicknames = BTreeSet::new();
+    let mut timeline = Vec::new();
+    let mut visited_log_dirs = HashSet::new();
+
+    for (launcher, root) in roots {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if !root.is_dir() || privacy::assert_safe_read_path(root).is_err() {
+            continue;
+        }
+
+        detected_launchers.insert(launcher.clone());
+
+        let mut log_dirs = Vec::new();
+        find_log_dirs(root, 0, deadline, &mut log_dirs);
+
+        for log_dir in log_dirs {
+            if Instant::now() >= deadline || timeline.len() >= MAX_TIMELINE_EVENTS {
+                break;
+            }
+            let canonical = fs::canonicalize(&log_dir).unwrap_or_else(|_| log_dir.clone());
+            if !visited_log_dirs.insert(canonical) {
+                continue;
+            }
+
+            scan_log_dir(
+                &log_dir,
+                launcher,
+                today,
+                &mut observed_nicknames,
+                &mut timeline,
+            );
+        }
+    }
+
+    timeline.sort_by_key(|ev| ev.timestamp_utc);
+
+    SessionHistorySection {
+        detected_launchers: detected_launchers.into_iter().collect(),
+        observed_nicknames: observed_nicknames.into_iter().collect(),
+        timeline,
+    }
+}
+
+fn find_log_dirs(dir: &Path, depth: usize, deadline: Instant, out: &mut Vec<PathBuf>) {
+    if depth > MAX_SEARCH_DEPTH || Instant::now() >= deadline {
+        return;
+    }
+    if privacy::assert_safe_read_path(dir).is_err() {
+        return;
+    }
+
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        if Instant::now() >= deadline {
+            return;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let lower = name_str.to_ascii_lowercase();
+
+        if lower == "logs" {
+            out.push(entry.path());
+            let blclient = entry.path().join("blclient");
+            if blclient.is_dir() {
+                out.push(blclient);
+            }
+            continue;
+        }
+
+        if SKIP_DIRS.contains(&lower.as_str()) {
+            continue;
+        }
+
+        find_log_dirs(&entry.path(), depth + 1, deadline, out);
+    }
+}
+
+fn scan_log_dir(
+    log_dir: &Path,
+    launcher: &str,
+    today: NaiveDate,
+    nicknames: &mut BTreeSet<String>,
+    timeline: &mut Vec<LogTimelineEvent>,
+) {
+    let Ok(entries) = fs::read_dir(log_dir) else {
+        return;
+    };
+
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || privacy::assert_safe_read_path(&path).is_err() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+
+        if name.eq_ignore_ascii_case("latest.log") {
+            if let Some(date) = file_mtime_local_date(&path)
+                && date == today
+            {
+                files.push((path, date, false));
+            }
+        } else if let Some(caps) = GZ_DATE_RE.captures(name)
+            && let Ok(date) = NaiveDate::parse_from_str(&caps[1], "%Y-%m-%d")
+            && date == today
+        {
+            files.push((path, date, true));
+        }
+    }
+
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (path, date, is_gz) in files {
+        if timeline.len() >= MAX_TIMELINE_EVENTS {
+            break;
+        }
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        let source_file = path.to_string_lossy().into_owned();
+
+        if is_gz {
+            let reader = BufReader::new(GzDecoder::new(file).take(MAX_LOG_BYTES));
+            parse_log_reader(reader, date, launcher, &source_file, nicknames, timeline);
+        } else {
+            let reader = BufReader::new(file.take(MAX_LOG_BYTES));
+            parse_log_reader(reader, date, launcher, &source_file, nicknames, timeline);
+        }
+    }
+}
+
+fn file_mtime_local_date(path: &Path) -> Option<NaiveDate> {
+    let modified: SystemTime = fs::metadata(path).ok()?.modified().ok()?;
+    let dt: DateTime<Local> = modified.into();
+    Some(dt.date_naive())
+}
+
+pub fn parse_log_reader<R: BufRead>(
+    mut reader: R,
+    log_date: NaiveDate,
+    launcher: &str,
+    source_file: &str,
+    nicknames: &mut BTreeSet<String>,
+    timeline: &mut Vec<LogTimelineEvent>,
+) {
+    let mut buf = Vec::with_capacity(512);
+
+    loop {
+        if timeline.len() >= MAX_TIMELINE_EVENTS {
+            break;
+        }
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+
+        let line = String::from_utf8_lossy(&buf);
+        if line.contains("[CHAT]") {
+            continue;
+        }
+
+        let timestamp_utc = extract_timestamp_utc(&line, log_date);
+
+        if let Some(caps) = SETTING_USER_RE.captures(&line) {
+            let nick = caps[1].to_string();
+            nicknames.insert(nick.clone());
+            timeline.push(LogTimelineEvent {
+                timestamp_utc,
+                launcher: launcher.to_string(),
+                source_file: source_file.to_string(),
+                event_type: LogEventType::SettingUser,
+                value: nick,
+            });
+            continue;
+        }
+
+        if let Some(caps) = CONNECTING_TO_RE.captures(&line) {
+            let host = caps[1].trim_end_matches('.').to_ascii_lowercase();
+            let value = format!("{host}:{}", &caps[2]);
+            timeline.push(LogTimelineEvent {
+                timestamp_utc,
+                launcher: launcher.to_string(),
+                source_file: source_file.to_string(),
+                event_type: LogEventType::ConnectingTo,
+                value,
+            });
+            continue;
+        }
+
+        if line.contains("Stopping!") {
+            timeline.push(LogTimelineEvent {
+                timestamp_utc,
+                launcher: launcher.to_string(),
+                source_file: source_file.to_string(),
+                event_type: LogEventType::ClientStopping,
+                value: "stopping".to_string(),
+            });
+            continue;
+        }
+
+        if line.contains("Disconnected from") || line.contains("Lost connection:") {
+            timeline.push(LogTimelineEvent {
+                timestamp_utc,
+                launcher: launcher.to_string(),
+                source_file: source_file.to_string(),
+                event_type: LogEventType::Disconnected,
+                value: "disconnected".to_string(),
+            });
+        }
+    }
+}
+
+fn extract_timestamp_utc(line: &str, log_date: NaiveDate) -> Option<DateTime<Utc>> {
+    let caps = TIME_PREFIX_RE.captures(line)?;
+    let time = NaiveTime::parse_from_str(&caps[1], "%H:%M:%S").ok()?;
+    let naive = log_date.and_time(time);
+    Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn known_launcher_roots() -> Vec<(String, PathBuf)> {
+    let mut roots = Vec::new();
+
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let base = PathBuf::from(appdata);
+            for (name, rel) in [
+                (".minecraft", ".minecraft"),
+                (".dawn", ".dawn"),
+                (".ogulniega", ".ogulniega"),
+                ("OneClient", "OneClient"),
+                ("ModrinthApp", "ModrinthApp"),
+                ("ModrinthApp", "com.modrinth.theseus"),
+                ("liquidlauncher", "liquidlauncher"),
+                ("PrismLauncher", "PrismLauncher"),
+                ("MultiMC", "MultiMC"),
+                ("ATLauncher", "ATLauncher"),
+                (".feather", ".feather"),
+                ("Crystal-Launcher", "Crystal-Launcher"),
+                ("TLauncher", ".tlauncher"),
+                ("SKlauncher", ".sklauncher"),
+            ] {
+                roots.push((name.to_string(), base.join(rel)));
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let base = PathBuf::from(profile);
+            for (name, rel) in [
+                (".lunarclient", ".lunarclient"),
+                (".dawn", ".dawn"),
+                (".ogulniega", ".ogulniega"),
+                ("OneClient", "OneClient"),
+                ("liquidlauncher", ".liquidlauncher"),
+                ("CurseForge", r"curseforge\minecraft"),
+            ] {
+                roots.push((name.to_string(), base.join(rel)));
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let base = PathBuf::from(home);
+            for (name, rel) in [
+                (".minecraft", ".minecraft"),
+                (".lunarclient", ".lunarclient"),
+                (".dawn", ".dawn"),
+                (".ogulniega", ".ogulniega"),
+                ("OneClient", "OneClient"),
+                ("liquidlauncher", ".liquidlauncher"),
+                (".feather", ".feather"),
+                ("Crystal-Launcher", ".crystal-launcher"),
+                ("TLauncher", ".tlauncher"),
+                ("SKlauncher", ".sklauncher"),
+                ("ModrinthApp", ".local/share/ModrinthApp"),
+                ("ModrinthApp", ".config/ModrinthApp"),
+                ("ModrinthApp", ".local/share/com.modrinth.theseus"),
+                ("PrismLauncher", ".local/share/PrismLauncher"),
+                ("MultiMC", ".local/share/MultiMC"),
+                ("liquidlauncher", ".local/share/liquidlauncher"),
+            ] {
+                roots.push((name.to_string(), base.join(rel)));
+            }
+        }
+    }
+
+    roots
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    use super::*;
+
+    #[test]
+    fn parses_allowlisted_events_and_drops_chat() {
+        let log_data = concat!(
+            "[10:15:02] [Render thread/INFO]: Setting user: AltAccount99\n",
+            "[10:15:05] [Render thread/INFO]: Connecting to authenticator\n",
+            "[10:15:06] [Render thread/INFO]: Connecting to Mojang session service\n",
+            "[10:15:10] [Render thread/INFO]: [CHAT] <Player> tajna wiadomosc Setting user: FakeNick\n",
+            "[10:15:12] [Render thread/INFO]: [System] [CHAT] Connecting to fake.server.pl, 25565\n",
+            "[10:15:20] [Render thread/INFO]: Connecting to play.example.pl., 25565\n",
+            "[10:15:25] [Render thread/INFO]: Connecting to localhost:25565\n",
+            "[10:45:00] [Render thread/INFO]: Disconnected from server: prywatny powod\n",
+            "[10:45:05] [Render thread/INFO]: Stopping!\n",
+        );
+
+        let date = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+        let mut nicks = BTreeSet::new();
+        let mut events = Vec::new();
+
+        parse_log_reader(
+            log_data.as_bytes(),
+            date,
+            ".minecraft",
+            "latest.log",
+            &mut nicks,
+            &mut events,
+        );
+
+        assert_eq!(nicks.into_iter().collect::<Vec<_>>(), vec!["AltAccount99"]);
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0].event_type, LogEventType::SettingUser);
+        assert_eq!(events[0].value, "AltAccount99");
+        assert_eq!(events[1].event_type, LogEventType::ConnectingTo);
+        assert_eq!(events[1].value, "play.example.pl:25565");
+        assert_eq!(events[2].event_type, LogEventType::ConnectingTo);
+        assert_eq!(events[2].value, "localhost:25565");
+        assert_eq!(events[3].event_type, LogEventType::Disconnected);
+        assert_eq!(events[3].value, "disconnected");
+        assert_eq!(events[4].event_type, LogEventType::ClientStopping);
+    }
+
+    #[test]
+    fn discovers_nested_launcher_profiles_and_reads_gz() {
+        let base = std::env::temp_dir().join(format!("mc_triage_logs_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let today = Local::now().date_naive();
+        let today_str = today.format("%Y-%m-%d").to_string();
+
+        let ogulniega_logs = base.join(".ogulniega").join("pvp").join("logs");
+        let modrinth_logs = base
+            .join("ModrinthApp")
+            .join("profiles")
+            .join("1.21")
+            .join("logs");
+        let prism_logs = base
+            .join("PrismLauncher")
+            .join("instances")
+            .join("main")
+            .join(".minecraft")
+            .join("logs");
+
+        fs::create_dir_all(&ogulniega_logs).unwrap();
+        fs::create_dir_all(&modrinth_logs).unwrap();
+        fs::create_dir_all(&prism_logs).unwrap();
+
+        fs::write(
+            ogulniega_logs.join("latest.log"),
+            "[11:00:00] [Render thread/INFO]: Setting user: MainNick\n[11:00:05] [Render thread/INFO]: Connecting to play.example.pl, 25565\n",
+        )
+        .unwrap();
+
+        let gz_path = modrinth_logs.join(format!("{today_str}-1.log.gz"));
+        let gz_file = File::create(&gz_path).unwrap();
+        let mut encoder = GzEncoder::new(gz_file, Compression::default());
+        encoder
+            .write_all(b"[09:30:00] [Render thread/INFO]: Setting user: SecondNick\n")
+            .unwrap();
+        encoder.finish().unwrap();
+
+        fs::write(
+            prism_logs.join("latest.log"),
+            "[12:00:00] [Render thread/INFO]: Stopping!\n",
+        )
+        .unwrap();
+
+        let roots = vec![
+            (".ogulniega".to_string(), base.join(".ogulniega")),
+            ("ModrinthApp".to_string(), base.join("ModrinthApp")),
+            ("PrismLauncher".to_string(), base.join("PrismLauncher")),
+        ];
+
+        let history = collect_from_roots(&roots, today, Instant::now() + Duration::from_secs(5));
+        let _ = fs::remove_dir_all(&base);
+
+        assert_eq!(history.detected_launchers.len(), 3);
+        assert_eq!(history.observed_nicknames, vec!["MainNick", "SecondNick"]);
+        assert_eq!(history.timeline.len(), 4);
+        assert_eq!(history.timeline[0].value, "SecondNick");
+        assert_eq!(history.timeline[1].value, "MainNick");
+        assert_eq!(history.timeline[2].value, "play.example.pl:25565");
+        assert_eq!(history.timeline[3].event_type, LogEventType::ClientStopping);
+    }
+}

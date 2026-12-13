@@ -1,0 +1,227 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::Duration;
+
+use crate::collector::jvm::RawJavaProcess;
+use crate::platform::linux::boot_time_utc;
+use crate::privacy;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcStatInfo {
+    pub ppid: u32,
+    pub start_time_ticks: u64,
+}
+
+fn clock_ticks_per_sec() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let v = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if v > 0 { v as u64 } else { 100 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        100
+    }
+}
+
+pub fn enumerate_java_processes() -> Result<Vec<RawJavaProcess>, String> {
+    let entries = fs::read_dir("/proc").map_err(|e| format!("Brak dostępu do /proc: {e}"))?;
+    let boot = boot_time_utc();
+    let clk_tck = clock_ticks_per_sec();
+    let mut out = Vec::new();
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+
+        let proc_dir = entry.path();
+        let comm = fs::read_to_string(proc_dir.join("comm"))
+            .ok()
+            .map(|s| s.trim().to_string());
+        let exe_path = fs::read_link(proc_dir.join("exe")).ok();
+
+        let is_java = comm.as_deref().is_some_and(|c| c == "java" || c == "javaw")
+            || exe_path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n == "java" || n == "javaw");
+
+        if !is_java {
+            continue;
+        }
+
+        let stat_info = fs::read_to_string(proc_dir.join("stat"))
+            .ok()
+            .and_then(|s| parse_proc_stat(&s));
+
+        let parent_pid = stat_info
+            .as_ref()
+            .and_then(|s| (s.ppid != 0).then_some(s.ppid));
+        let start_time_utc = match (boot, stat_info.as_ref()) {
+            (Some(b), Some(st)) if clk_tck > 0 => {
+                let ms = (st.start_time_ticks.saturating_mul(1000)) / clk_tck;
+                Some(b + Duration::milliseconds(ms as i64))
+            }
+            _ => None,
+        };
+
+        let raw_cmdline = fs::read(proc_dir.join("cmdline"))
+            .ok()
+            .and_then(|bytes| parse_cmdline_bytes(&bytes));
+
+        let process_name = comm.unwrap_or_else(|| {
+            exe_path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("java")
+                .to_string()
+        });
+
+        out.push(RawJavaProcess {
+            pid,
+            parent_pid,
+            process_name,
+            exe_path,
+            start_time_utc,
+            raw_cmdline,
+        });
+    }
+
+    Ok(out)
+}
+
+pub fn read_cmdline_redacted(pid: u32) -> Option<String> {
+    let bytes = fs::read(Path::new("/proc").join(pid.to_string()).join("cmdline")).ok()?;
+    parse_cmdline_bytes(&bytes)
+}
+
+pub fn read_tracer_pid(pid: u32) -> Option<u32> {
+    let content =
+        fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("status")).ok()?;
+    parse_status_tracer_pid(&content)
+}
+
+pub fn read_ld_env_vars(pid: u32) -> (Option<String>, Option<String>) {
+    let Ok(bytes) = fs::read(Path::new("/proc").join(pid.to_string()).join("environ")) else {
+        return (None, None);
+    };
+    parse_environ_ld_vars(&bytes)
+}
+
+pub fn parse_cmdline_bytes(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+
+    let mut parts = Vec::new();
+    for chunk in raw.split(|&b| b == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(chunk);
+        if s.chars().any(char::is_whitespace) {
+            parts.push(format!("\"{s}\""));
+        } else {
+            parts.push(s.into_owned());
+        }
+    }
+
+    if parts.is_empty() {
+        return None;
+    }
+
+    Some(privacy::redact_command_line(&parts.join(" ")))
+}
+
+pub fn parse_proc_stat(content: &str) -> Option<ProcStatInfo> {
+    let rparen = content.rfind(')')?;
+    let rest = content.get(rparen + 1..)?.trim_start();
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+
+    // Po `(comm)` indeks 0 to pole 3 (`state`), indeks 1 to `ppid`, indeks 19 to pole 22 (`starttime`).
+    let ppid = fields.get(1)?.parse::<u32>().ok()?;
+    let start_time_ticks = fields.get(19)?.parse::<u64>().ok()?;
+
+    Some(ProcStatInfo {
+        ppid,
+        start_time_ticks,
+    })
+}
+
+pub fn parse_status_tracer_pid(content: &str) -> Option<u32> {
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("TracerPid:") {
+            return rest.trim().parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+pub fn parse_environ_ld_vars(raw: &[u8]) -> (Option<String>, Option<String>) {
+    let mut ld_preload = None;
+    let mut ld_library_path = None;
+
+    for chunk in raw.split(|&b| b == 0) {
+        if let Some(val) = chunk.strip_prefix(b"LD_PRELOAD=") {
+            let s = String::from_utf8_lossy(val).into_owned();
+            if !s.is_empty() {
+                ld_preload = Some(s);
+            }
+        } else if let Some(val) = chunk.strip_prefix(b"LD_LIBRARY_PATH=") {
+            let s = String::from_utf8_lossy(val).into_owned();
+            if !s.is_empty() {
+                ld_library_path = Some(s);
+            }
+        }
+    }
+
+    (ld_preload, ld_library_path)
+}
+
+pub fn exe_path_for_pid(pid: u32) -> Option<PathBuf> {
+    fs::read_link(Path::new("/proc").join(pid.to_string()).join("exe")).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_proc_stat_with_spaces_and_parens_in_comm() {
+        let sample = "14820 (java (mc client)) S 4200 14820 4200 0 -1 4194304 100 0 0 0 50 10 0 0 20 0 32 0 987654 12345678 1000";
+        let st = parse_proc_stat(sample).unwrap();
+        assert_eq!(st.ppid, 4200);
+        assert_eq!(st.start_time_ticks, 987654);
+    }
+
+    #[test]
+    fn parses_cmdline_preserves_spaces_and_redacts_tokens() {
+        let raw = b"/usr/bin/java\0--gameDir\0/home/user/My Games/.minecraft\0--accessToken\0secret_jwt_123\0--canaryToken\0canary_val\0";
+        let parsed = parse_cmdline_bytes(raw).unwrap();
+        assert!(parsed.contains("\"/home/user/My Games/.minecraft\""));
+        assert!(!parsed.contains("secret_jwt_123"));
+        assert!(!parsed.contains("canary_val"));
+        assert!(parsed.contains("--accessToken [REDACTED]"));
+        assert!(parsed.contains("--canaryToken [REDACTED]"));
+    }
+
+    #[test]
+    fn parses_status_tracer_pid_and_only_ld_env_vars() {
+        let status =
+            "Name:\tjava\nState:\tS (sleeping)\nPid:\t1234\nTracerPid:\t9999\nUid:\t1000\n";
+        assert_eq!(parse_status_tracer_pid(status), Some(9999));
+
+        let env = b"HOME=/home/user\0AWS_SECRET_ACCESS_KEY=supersecret\0LD_PRELOAD=/tmp/hook.so\0DISCORD_TOKEN=abc\0LD_LIBRARY_PATH=/opt/natives\0";
+        let (preload, lib_path) = parse_environ_ld_vars(env);
+        assert_eq!(preload.as_deref(), Some("/tmp/hook.so"));
+        assert_eq!(lib_path.as_deref(), Some("/opt/natives"));
+    }
+}
