@@ -170,6 +170,8 @@ pub struct TcpConnectionEntry {
     pub remote_addr: String,
     pub remote_port: u16,
     pub state: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_domains: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +189,8 @@ pub struct JvmInstance {
     pub pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_exe_path: Option<String>,
     pub process_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exe_path: Option<String>,
@@ -218,10 +222,19 @@ pub struct JvmInstance {
     pub jcmd: Option<JcmdReport>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddedNative {
+    pub entry_path: String,
+    pub file_name: String,
+    pub sha256: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModJarInfo {
     pub file_name: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
     pub size_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtime_utc: Option<DateTime<Utc>>,
@@ -242,6 +255,8 @@ pub struct ModJarInfo {
     pub class_entry_count: u32,
     pub manifest_agent_classes: Vec<String>,
     pub embedded_native_libs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub embedded_native_hashes: Vec<EmbeddedNative>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parse_error: Option<String>,
 }
@@ -402,6 +417,10 @@ pub struct ForeignProcessHandle {
     pub source_exe_path: Option<String>,
     pub target_java_pid: u32,
     pub granted_access: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_status: Option<SignatureStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_subject: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -433,6 +452,14 @@ pub struct BamEntry {
     pub exe_path: String,
     pub last_execution_utc: DateTime<Utc>,
     pub user_sid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dos_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_exists: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_status: Option<SignatureStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_subject: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -526,6 +553,8 @@ pub struct LinuxFdEntry {
     pub target: String,
     pub is_deleted: bool,
     pub is_shm_or_memfd: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapped_executable: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_jar_info: Option<ModJarInfo>,
 }

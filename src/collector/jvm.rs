@@ -15,6 +15,7 @@ const MAX_MODS_PER_INSTANCE: usize = 500;
 pub struct RawJavaProcess {
     pub pid: u32,
     pub parent_pid: Option<u32>,
+    pub parent_exe_path: Option<PathBuf>,
     pub process_name: String,
     pub exe_path: Option<PathBuf>,
     pub start_time_utc: Option<DateTime<Utc>>,
@@ -91,6 +92,9 @@ pub async fn inspect_jvm_instance(proc: RawJavaProcess, enable_jcmd: bool) -> Jv
     JvmInstance {
         pid: proc.pid,
         parent_pid: proc.parent_pid,
+        parent_exe_path: proc
+            .parent_exe_path
+            .map(|p| p.to_string_lossy().into_owned()),
         process_name: proc.process_name,
         exe_path: proc.exe_path.map(|p| p.to_string_lossy().into_owned()),
         start_time_utc: proc.start_time_utc,
@@ -222,10 +226,10 @@ pub fn collect_mod_jars(
         sep,
     );
 
-    let mut jar_paths = Vec::new();
-    let mut seen = HashSet::new();
+    let mut jar_paths: Vec<(PathBuf, &'static str)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
 
-    for (target, max_depth) in search_paths {
+    for (target, max_depth, source) in search_paths {
         if jar_paths.len() >= MAX_MODS_PER_INSTANCE {
             break;
         }
@@ -234,22 +238,47 @@ pub fn collect_mod_jars(
         }
         if target.is_file() {
             if is_jar_file(&target) {
-                push_unique_path(&target, &mut seen, &mut jar_paths);
+                push_unique_path(&target, source, &mut seen, &mut jar_paths);
             }
         } else if target.is_dir() {
-            walk_mod_dir(&target, 0, max_depth, &mut seen, &mut jar_paths);
+            walk_mod_dir(&target, 0, max_depth, source, &mut seen, &mut jar_paths);
         }
     }
 
-    jar_paths.sort();
+    jar_paths.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut mods = Vec::with_capacity(jar_paths.len());
-    for path in jar_paths {
-        if let Ok(info) = jars::inspect_jar(&path, process_start_utc) {
+    for (path, source) in jar_paths {
+        if let Ok(mut info) = jars::inspect_jar(&path, process_start_utc) {
+            info.source = source.to_string();
             mods.push(info);
         }
     }
     mods
+}
+
+pub fn is_isolated_launcher_profile(game_dir: &Path) -> bool {
+    let norm = format!(
+        "/{}/",
+        game_dir
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_ascii_lowercase()
+    );
+    const ISOLATED_MARKERS: &[&str] = &[
+        "/modrinthapp/profiles/",
+        "/com.modrinth.theseus/profiles/",
+        "/prismlauncher/instances/",
+        "/multimc/instances/",
+        "/polyfrost/oneclient/clusters/",
+        "/oneclient/clusters/",
+        "/curseforge/minecraft/instances/",
+        "/atlauncher/instances/",
+        "/.lunarclient/",
+        "/.feather/",
+    ];
+    ISOLATED_MARKERS.iter().any(|m| norm.contains(m))
 }
 
 pub fn build_mod_search_paths(
@@ -259,19 +288,9 @@ pub fn build_mod_search_paths(
     mc_version: Option<&str>,
     fabric_add_mods: &[String],
     path_sep: char,
-) -> Vec<(PathBuf, usize)> {
+) -> Vec<(PathBuf, usize, &'static str)> {
     let mut paths = Vec::new();
-
-    if let Some(gd) = game_dir {
-        paths.push((gd.join("mods"), MAX_MODS_DEPTH));
-    }
-
-    if let Some(folder) = fabric_mods_folder {
-        paths.push((
-            resolve_relative(Path::new(folder), game_dir),
-            MAX_MODS_DEPTH,
-        ));
-    }
+    let has_isolated_override = ichor_local_mod_path.is_some() || fabric_mods_folder.is_some();
 
     if let Some(local_mod_path) = ichor_local_mod_path {
         for entry in local_mod_path.split(path_sep) {
@@ -281,13 +300,29 @@ pub fn build_mod_search_paths(
             }
             let dir = resolve_relative(Path::new(entry), game_dir);
             if let Some(active_sub) = find_active_version_subdir(&dir, mc_version) {
-                // Skanuj .jar bezpośrednio w localModPath (depth 0) + tylko aktywny podfolder wersji.
-                paths.push((dir, 0));
-                paths.push((active_sub, MAX_MODS_DEPTH));
+                paths.push((dir, 0, "active_profile"));
+                paths.push((active_sub, MAX_MODS_DEPTH, "active_profile"));
             } else {
-                paths.push((dir, MAX_MODS_DEPTH));
+                paths.push((dir, MAX_MODS_DEPTH, "active_profile"));
             }
         }
+    }
+
+    if let Some(folder) = fabric_mods_folder {
+        paths.push((
+            resolve_relative(Path::new(folder), game_dir),
+            MAX_MODS_DEPTH,
+            "active_profile",
+        ));
+    }
+
+    if !has_isolated_override && let Some(gd) = game_dir {
+        let source = if is_isolated_launcher_profile(gd) {
+            "active_profile"
+        } else {
+            "game_dir_mods"
+        };
+        paths.push((gd.join("mods"), MAX_MODS_DEPTH, source));
     }
 
     for raw in fabric_add_mods {
@@ -306,11 +341,19 @@ pub fn build_mod_search_paths(
                         if line.is_empty() || line.starts_with('#') {
                             continue;
                         }
-                        paths.push((resolve_relative(Path::new(line), game_dir), MAX_MODS_DEPTH));
+                        paths.push((
+                            resolve_relative(Path::new(line), game_dir),
+                            MAX_MODS_DEPTH,
+                            "fabric_add_mods",
+                        ));
                     }
                 }
             } else {
-                paths.push((resolve_relative(Path::new(entry), game_dir), MAX_MODS_DEPTH));
+                paths.push((
+                    resolve_relative(Path::new(entry), game_dir),
+                    MAX_MODS_DEPTH,
+                    "fabric_add_mods",
+                ));
             }
         }
     }
@@ -388,8 +431,9 @@ fn walk_mod_dir(
     dir: &Path,
     depth: usize,
     max_depth: usize,
-    seen: &mut HashSet<PathBuf>,
-    out: &mut Vec<PathBuf>,
+    source: &'static str,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<(PathBuf, &'static str)>,
 ) {
     if depth > max_depth || out.len() >= MAX_MODS_PER_INSTANCE {
         return;
@@ -416,10 +460,10 @@ fn walk_mod_dir(
                 .and_then(|s| s.to_str())
                 .is_some_and(|n| n.eq_ignore_ascii_case("dependencies"));
             if !is_dependencies {
-                walk_mod_dir(&path, depth + 1, max_depth, seen, out);
+                walk_mod_dir(&path, depth + 1, max_depth, source, seen, out);
             }
         } else if path.is_file() && is_jar_file(&path) {
-            push_unique_path(&path, seen, out);
+            push_unique_path(&path, source, seen, out);
         }
     }
 }
@@ -430,10 +474,20 @@ fn is_jar_file(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
 }
 
-fn push_unique_path(path: &Path, seen: &mut HashSet<PathBuf>, out: &mut Vec<PathBuf>) {
-    let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+fn push_unique_path(
+    path: &Path,
+    source: &'static str,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<(PathBuf, &'static str)>,
+) {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = if cfg!(windows) {
+        canonical.to_string_lossy().to_ascii_lowercase()
+    } else {
+        canonical.to_string_lossy().into_owned()
+    };
     if seen.insert(key) {
-        out.push(path.to_path_buf());
+        out.push((path.to_path_buf(), source));
     }
 }
 
@@ -574,5 +628,61 @@ mod tests {
             ]
         );
         assert!(mods.iter().all(|m| m.modified_after_start == Some(true)));
+        let active_ids: Vec<&str> = mods
+            .iter()
+            .filter(|m| m.source == "active_profile")
+            .filter_map(|m| m.mod_id.as_deref())
+            .collect();
+        assert!(active_ids.contains(&"mod_lunar_active"));
+        assert!(active_ids.contains(&"mod_lunar_root"));
+    }
+
+    #[test]
+    fn isolates_profile_mods_and_prevents_global_dot_minecraft_leakage() {
+        let base = std::env::temp_dir().join(format!("mc_triage_iso_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let global_mc = base.join(".minecraft");
+        let lunar_mods = base.join(".lunarclient").join("profiles").join("mods");
+        let modrinth_prof = base.join("ModrinthApp").join("profiles").join("PvP");
+
+        create_minimal_jar(
+            &global_mc.join("mods").join("global_only.jar"),
+            "global_only",
+        );
+        create_minimal_jar(&lunar_mods.join("lunar_mod.jar"), "lunar_mod");
+        create_minimal_jar(&modrinth_prof.join("mods").join("mr_mod.jar"), "mr_mod");
+
+        let lunar_res = collect_mod_jars(
+            Some(&global_mc),
+            None,
+            Some(&lunar_mods.to_string_lossy()),
+            None,
+            &[],
+            None,
+        );
+        assert_eq!(lunar_res.len(), 1);
+        assert_eq!(lunar_res[0].mod_id.as_deref(), Some("lunar_mod"));
+        assert_eq!(lunar_res[0].source, "active_profile");
+
+        let mr_dup = modrinth_prof.join("mods").join("mr_mod.jar");
+        let mr_res = collect_mod_jars(
+            Some(&modrinth_prof),
+            None,
+            None,
+            None,
+            &[mr_dup.to_string_lossy().into_owned()],
+            None,
+        );
+        assert_eq!(mr_res.len(), 1);
+        assert_eq!(mr_res[0].mod_id.as_deref(), Some("mr_mod"));
+        assert_eq!(mr_res[0].source, "active_profile");
+
+        let vanilla_res = collect_mod_jars(Some(&global_mc), None, None, None, &[], None);
+        assert_eq!(vanilla_res.len(), 1);
+        assert_eq!(vanilla_res[0].mod_id.as_deref(), Some("global_only"));
+        assert_eq!(vanilla_res[0].source, "game_dir_mods");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

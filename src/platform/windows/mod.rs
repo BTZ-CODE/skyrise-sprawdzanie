@@ -1,4 +1,5 @@
 pub mod artifacts;
+pub mod dns;
 pub mod handles;
 pub mod memory;
 pub mod modules;

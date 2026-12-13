@@ -105,6 +105,17 @@ pub fn list_network_interfaces() -> Result<Vec<NetworkInterfaceEntry>, String> {
     }
 }
 
+pub fn read_local_dns_cache_ip_map() -> HashMap<String, Vec<String>> {
+    #[cfg(windows)]
+    {
+        windows::dns::read_dns_cache_ip_map()
+    }
+    #[cfg(not(windows))]
+    {
+        HashMap::new()
+    }
+}
+
 pub fn collect_os_artifacts(
     java_pids: &HashSet<u32>,
     java_meta: &HashMap<u32, (Option<String>, Option<DateTime<Utc>>)>,
@@ -230,8 +241,10 @@ pub fn collect_os_artifacts(
             detail: usn_err.or_else(|| Some(format!("zdarzenia: {usn_count}"))),
         });
 
+        let boot_time = windows::boot_time_utc();
+
         let t = Instant::now();
-        match windows::artifacts::collect_bam_entries() {
+        match windows::artifacts::collect_bam_entries(boot_time) {
             Ok(entries) => {
                 win.bam_entries = entries;
                 diagnostics.push(CollectorDiagnostic {
@@ -250,7 +263,7 @@ pub fn collect_os_artifacts(
         }
 
         let t = Instant::now();
-        match windows::artifacts::collect_prefetch_entries() {
+        match windows::artifacts::collect_prefetch_entries(&win.bam_entries, boot_time) {
             Ok(entries) => {
                 win.prefetch_entries = entries;
                 diagnostics.push(CollectorDiagnostic {

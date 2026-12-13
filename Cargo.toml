@@ -1,6 +1,6 @@
 [package]
 name = "skyrise-sprawdzanie"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Read-only, transparent user-mode Minecraft triage collector (Windows + Linux)"
@@ -39,6 +39,7 @@ tokio = { version = "1.54", default-features = false, features = ["net", "io-uti
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "gzip"] }
 windows = { version = "0.101", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_Dns",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
@@ -54,6 +55,7 @@ windows = { version = "0.101", features = [
     "Win32_System_EventLog",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",

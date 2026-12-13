@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::schema::TcpConnectionEntry;
 
@@ -60,6 +60,20 @@ pub fn pick_primary_candidate_pid(
     None
 }
 
+pub fn attach_resolved_domains(
+    conns: &mut [TcpConnectionEntry],
+    ip_to_domains: &HashMap<String, Vec<String>>,
+) {
+    if ip_to_domains.is_empty() {
+        return;
+    }
+    for conn in conns {
+        if let Some(domains) = ip_to_domains.get(&conn.remote_addr) {
+            conn.resolved_domains = domains.clone();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,6 +86,7 @@ mod tests {
             remote_addr: raddr.to_string(),
             remote_port: rport,
             state: state.to_string(),
+            resolved_domains: Vec::new(),
         }
     }
 
@@ -112,5 +127,22 @@ mod tests {
         assert_eq!(other.len(), 1);
         assert_eq!(other[0].pid, 200);
         assert_eq!(other[0].remote_addr, "51.9.8.7");
+    }
+
+    #[test]
+    fn attaches_resolved_domains_by_remote_addr() {
+        let mut retained = vec![
+            conn(100, 50001, "104.16.0.1", 443, "ESTABLISHED"),
+            conn(100, 50002, "185.1.2.3", 25565, "ESTABLISHED"),
+        ];
+        let mut map = HashMap::new();
+        map.insert(
+            "104.16.0.1".to_string(),
+            vec!["api.example.com".to_string()],
+        );
+
+        attach_resolved_domains(&mut retained, &map);
+        assert_eq!(retained[0].resolved_domains, vec!["api.example.com"]);
+        assert!(retained[1].resolved_domains.is_empty());
     }
 }

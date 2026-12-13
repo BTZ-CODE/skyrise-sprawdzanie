@@ -97,6 +97,7 @@ fn parse_tcp_v4_table(buf: &[u8], filter_pids: Option<&HashSet<u32>>) -> Vec<Tcp
             remote_addr: ipv4_from_raw(row.dwRemoteAddr),
             remote_port: tcp_port_from_raw(row.dwRemotePort),
             state: tcp_state_name(row.dwState).to_string(),
+            resolved_domains: Vec::new(),
         });
     }
 
@@ -173,6 +174,7 @@ fn parse_tcp_v6_table(buf: &[u8], filter_pids: Option<&HashSet<u32>>) -> Vec<Tcp
             remote_addr: ipv6_or_mapped_from_bytes(row.ucRemoteAddr),
             remote_port: tcp_port_from_raw(row.dwRemotePort),
             state: tcp_state_name(row.dwState).to_string(),
+            resolved_domains: Vec::new(),
         });
     }
 

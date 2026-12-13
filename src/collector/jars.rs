@@ -7,10 +7,12 @@ use sha2::{Digest, Sha256, Sha512};
 use zip::ZipArchive;
 
 use crate::privacy;
-use crate::schema::ModJarInfo;
+use crate::schema::{EmbeddedNative, ModJarInfo};
 
 const HASH_BUF_SIZE: usize = 64 * 1024;
 const MAX_METADATA_BYTES: u64 = 512 * 1024;
+const MAX_NATIVE_HASH_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_EMBEDDED_NATIVES_HASHED: usize = 64;
 
 pub fn inspect_jar(
     path: &Path,
@@ -55,6 +57,7 @@ pub fn inspect_jar_from_file(
     let mut info = ModJarInfo {
         file_name,
         path: path_display,
+        source: String::new(),
         size_bytes,
         mtime_utc,
         ctime_utc,
@@ -68,6 +71,7 @@ pub fn inspect_jar_from_file(
         class_entry_count: 0,
         manifest_agent_classes: Vec::new(),
         embedded_native_libs: Vec::new(),
+        embedded_native_hashes: Vec::new(),
         parse_error: None,
     };
 
@@ -109,6 +113,25 @@ pub fn inspect_jar_from_file(
         }
     }
     info.embedded_native_libs.sort();
+
+    for entry_path in info
+        .embedded_native_libs
+        .iter()
+        .take(MAX_EMBEDDED_NATIVES_HASHED)
+    {
+        if let Some(sha256) = hash_zip_entry_sha256(&mut archive, entry_path) {
+            let file_name = entry_path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(entry_path)
+                .to_string();
+            info.embedded_native_hashes.push(EmbeddedNative {
+                entry_path: entry_path.clone(),
+                file_name,
+                sha256,
+            });
+        }
+    }
 
     let mut errors = Vec::new();
 
@@ -176,11 +199,139 @@ fn read_zip_text(archive: &mut ZipArchive<File>, name: &str) -> Result<String, S
     Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
+fn hash_zip_entry_sha256(archive: &mut ZipArchive<File>, name: &str) -> Option<String> {
+    let mut entry = archive.by_name(name).ok()?;
+    if entry.size() > MAX_NATIVE_HASH_BYTES {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; HASH_BUF_SIZE];
+    let mut total = 0u64;
+    loop {
+        let n = entry.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > MAX_NATIVE_HASH_BYTES {
+            return None;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+pub fn sanitize_lenient_json(input: &str) -> String {
+    let stripped = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let no_comments = strip_comments_and_escape_controls(stripped);
+    strip_trailing_commas(&no_comments)
+}
+
+fn strip_comments_and_escape_controls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while let Some(ch) = chars.next() {
+        if in_string {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                out.push(ch);
+                escaped = true;
+            } else if ch == '"' {
+                out.push(ch);
+                in_string = false;
+            } else if (ch as u32) <= 0x1F {
+                match ch {
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '\u{0008}' => out.push_str("\\b"),
+                    '\u{000C}' => out.push_str("\\f"),
+                    c => out.push_str(&format!("\\u{:04x}", c as u32)),
+                }
+            } else {
+                out.push(ch);
+            }
+        } else if ch == '"' {
+            in_string = true;
+            out.push(ch);
+        } else if ch == '/' {
+            match chars.peek() {
+                Some(&'/') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if c == '\n' {
+                            out.push('\n');
+                            break;
+                        }
+                    }
+                }
+                Some(&'*') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '*' && chars.peek() == Some(&'/') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                    out.push(' ');
+                }
+                _ => out.push('/'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+
+    out
+}
+
+fn strip_trailing_commas(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (i, &ch) in chars.iter().enumerate() {
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+            out.push(ch);
+        } else if ch == ',' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && matches!(chars[j], '}' | ']') {
+                continue;
+            }
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+
+    out
+}
+
 fn parse_fabric_json(archive: &mut ZipArchive<File>, info: &mut ModJarInfo) -> Result<(), String> {
     info.mod_loader = Some("fabric".to_string());
     let text = read_zip_text(archive, "fabric.mod.json")?;
+    let clean = sanitize_lenient_json(&text);
     let val: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("Zły fabric.mod.json: {e}"))?;
+        serde_json::from_str(&clean).map_err(|e| format!("Zły fabric.mod.json: {e}"))?;
     info.mod_id = val
         .get("id")
         .and_then(|v| v.as_str())
@@ -199,8 +350,9 @@ fn parse_fabric_json(archive: &mut ZipArchive<File>, info: &mut ModJarInfo) -> R
 fn parse_quilt_json(archive: &mut ZipArchive<File>, info: &mut ModJarInfo) -> Result<(), String> {
     info.mod_loader = Some("quilt".to_string());
     let text = read_zip_text(archive, "quilt.mod.json")?;
+    let clean = sanitize_lenient_json(&text);
     let val: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("Zły quilt.mod.json: {e}"))?;
+        serde_json::from_str(&clean).map_err(|e| format!("Zły quilt.mod.json: {e}"))?;
     if let Some(loader) = val.get("quilt_loader") {
         info.mod_id = loader
             .get("id")
@@ -391,6 +543,79 @@ mod tests {
                 .as_deref()
                 .unwrap_or("")
                 .contains("fabric.mod.json")
+        );
+    }
+
+    #[test]
+    fn parses_lenient_fabric_json_with_bom_controls_comments_and_trailing_commas() {
+        let path =
+            std::env::temp_dir().join(format!("mc_triage_lenient_{}.jar", std::process::id()));
+        let raw_json = concat!(
+            "\u{FEFF}{\n",
+            "  // line comment\n",
+            "  \"schemaVersion\": 1,\n",
+            "  /* block\n",
+            "     comment */\n",
+            "  \"id\": \"lenient_mod\",\n",
+            "  \"name\": \"Lenient\tMod\",\n",
+            "  \"description\": \"Line 1\nLine 2\u{0007} https://example.com, }\",\n",
+            "  \"version\": \"3.4.5\",\n",
+            "  \"authors\": [\"Alice\", \"Bob\", /* trailing */ ],\n",
+            "}\n"
+        );
+        write_test_jar(&path, &[("fabric.mod.json", raw_json.as_bytes())]);
+
+        let info = inspect_jar(&path, None).unwrap();
+        let _ = fs::remove_file(&path);
+
+        assert!(
+            info.parse_error.is_none(),
+            "unexpected error: {:?}",
+            info.parse_error
+        );
+        assert_eq!(info.mod_loader.as_deref(), Some("fabric"));
+        assert_eq!(info.mod_id.as_deref(), Some("lenient_mod"));
+        assert_eq!(info.mod_name.as_deref(), Some("Lenient\tMod"));
+        assert_eq!(info.mod_version.as_deref(), Some("3.4.5"));
+    }
+
+    #[test]
+    fn hashes_embedded_natives_in_synthetic_jar() {
+        let path =
+            std::env::temp_dir().join(format!("mc_triage_natives_{}.jar", std::process::id()));
+        let dll_bytes = b"MZ\x90\x00fake-windows-native-payload";
+        let so_bytes = b"\x7FELFfake-linux-native-payload";
+        write_test_jar(
+            &path,
+            &[
+                ("fabric.mod.json", br#"{"id":"natmod","version":"1.0"}"#),
+                ("META-INF/natives/win64/helper.dll", dll_bytes),
+                ("natives/linux/libhelper.so", so_bytes),
+            ],
+        );
+
+        let info = inspect_jar(&path, None).unwrap();
+        let _ = fs::remove_file(&path);
+
+        let expected_dll_sha = hex::encode(Sha256::digest(dll_bytes));
+        let expected_so_sha = hex::encode(Sha256::digest(so_bytes));
+
+        assert_eq!(info.embedded_native_hashes.len(), 2);
+        assert_eq!(
+            info.embedded_native_hashes[0],
+            EmbeddedNative {
+                entry_path: "META-INF/natives/win64/helper.dll".to_string(),
+                file_name: "helper.dll".to_string(),
+                sha256: expected_dll_sha,
+            }
+        );
+        assert_eq!(
+            info.embedded_native_hashes[1],
+            EmbeddedNative {
+                entry_path: "natives/linux/libhelper.so".to_string(),
+                file_name: "libhelper.so".to_string(),
+                sha256: expected_so_sha,
+            }
         );
     }
 }

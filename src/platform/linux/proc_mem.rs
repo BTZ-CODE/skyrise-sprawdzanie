@@ -19,11 +19,13 @@ const STANDARD_LIB_PREFIXES: &[&str] = &[
 pub fn inspect_process_fds(
     pid: u32,
     process_start_utc: Option<DateTime<Utc>>,
+    maps_content: Option<&str>,
 ) -> Vec<LinuxFdEntry> {
     let fd_dir = Path::new("/proc").join(pid.to_string()).join("fd");
     let Ok(entries) = fs::read_dir(&fd_dir) else {
         return Vec::new();
     };
+    let exec_targets = maps_content.map(parse_executable_map_targets);
 
     let mut out = Vec::new();
     for entry in entries.flatten() {
@@ -73,11 +75,20 @@ pub fn inspect_process_fds(
             }
         }
 
+        let mapped_executable = if is_shm_or_memfd {
+            exec_targets
+                .as_ref()
+                .map(|targets| is_fd_mapped_executable(&target, targets))
+        } else {
+            None
+        };
+
         out.push(LinuxFdEntry {
             fd,
             target,
             is_deleted,
             is_shm_or_memfd,
+            mapped_executable,
             deleted_jar_info,
         });
     }
@@ -86,12 +97,53 @@ pub fn inspect_process_fds(
     out
 }
 
-pub fn inspect_process_maps(pid: u32, jre_root: Option<&str>) -> Vec<String> {
+pub fn read_process_maps(pid: u32) -> Option<String> {
     let maps_path = Path::new("/proc").join(pid.to_string()).join("maps");
-    let Ok(content) = fs::read_to_string(maps_path) else {
+    fs::read_to_string(maps_path).ok()
+}
+
+pub fn inspect_process_maps(pid: u32, jre_root: Option<&str>) -> Vec<String> {
+    let Some(content) = read_process_maps(pid) else {
         return Vec::new();
     };
     parse_unusual_maps(&content, jre_root)
+}
+
+fn normalize_map_target(raw: &str) -> String {
+    raw.trim()
+        .trim_end_matches(" (deleted)")
+        .trim_start_matches('/')
+        .to_string()
+}
+
+pub fn parse_executable_map_targets(content: &str) -> HashSet<String> {
+    let mut exec = HashSet::new();
+    for line in content.lines() {
+        let mut parts = line.splitn(6, char::is_whitespace);
+        let _addr = parts.next();
+        let Some(perms) = parts.next() else {
+            continue;
+        };
+        if !perms.contains('x') {
+            continue;
+        }
+        let _offset = parts.next();
+        let _dev = parts.next();
+        let _inode = parts.next();
+        let Some(rest) = parts.next() else {
+            continue;
+        };
+        let path = rest.trim();
+        if path.is_empty() || path.starts_with('[') {
+            continue;
+        }
+        exec.insert(normalize_map_target(path));
+    }
+    exec
+}
+
+pub fn is_fd_mapped_executable(target: &str, exec_targets: &HashSet<String>) -> bool {
+    exec_targets.contains(&normalize_map_target(target))
 }
 
 pub fn parse_unusual_maps(content: &str, jre_root: Option<&str>) -> Vec<String> {
@@ -107,7 +159,9 @@ pub fn parse_unusual_maps(content: &str, jre_root: Option<&str>) -> Vec<String> 
     for line in content.lines() {
         let mut parts = line.splitn(6, char::is_whitespace);
         let _addr = parts.next();
-        let _perms = parts.next();
+        let Some(perms) = parts.next() else {
+            continue;
+        };
         let _offset = parts.next();
         let _dev = parts.next();
         let _inode = parts.next();
@@ -132,7 +186,7 @@ pub fn parse_unusual_maps(content: &str, jre_root: Option<&str>) -> Vec<String> 
             .is_some_and(|pref| path.starts_with(pref));
 
         if is_deleted || is_temp_or_mem || (is_so && !is_std_lib && !is_jre) {
-            found.insert(path.to_string());
+            found.insert(format!("{perms} {path}"));
         }
     }
 
@@ -227,12 +281,20 @@ mod tests {
         assert_eq!(
             res,
             vec![
-                "/dev/shm/payload",
-                "/home/user/.cache/mod_hook.so (deleted)",
-                "/home/user/custom/native_cheat.so",
-                "/memfd:agent (deleted)",
-                "/tmp/injected.so",
+                "r-xp /home/user/.cache/mod_hook.so (deleted)",
+                "r-xp /home/user/custom/native_cheat.so",
+                "r-xp /memfd:agent (deleted)",
+                "r-xp /tmp/injected.so",
+                "rw-s /dev/shm/payload",
             ]
         );
+
+        let exec_targets = parse_executable_map_targets(sample);
+        assert!(is_fd_mapped_executable(
+            "/memfd:agent (deleted)",
+            &exec_targets
+        ));
+        assert!(is_fd_mapped_executable("memfd:agent", &exec_targets));
+        assert!(!is_fd_mapped_executable("/dev/shm/payload", &exec_targets));
     }
 }

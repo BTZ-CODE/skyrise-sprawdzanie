@@ -314,69 +314,132 @@ fn extract_timestamp_utc(line: &str, log_date: NaiveDate) -> Option<DateTime<Utc
 }
 
 fn known_launcher_roots() -> Vec<(String, PathBuf)> {
-    let mut roots = Vec::new();
-
     #[cfg(windows)]
     {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            let base = PathBuf::from(appdata);
-            for (name, rel) in [
-                (".minecraft", ".minecraft"),
-                (".dawn", ".dawn"),
-                (".ogulniega", ".ogulniega"),
-                ("OneClient", "OneClient"),
-                ("ModrinthApp", "ModrinthApp"),
-                ("ModrinthApp", "com.modrinth.theseus"),
-                ("liquidlauncher", "liquidlauncher"),
-                ("PrismLauncher", "PrismLauncher"),
-                ("MultiMC", "MultiMC"),
-                ("ATLauncher", "ATLauncher"),
-                (".feather", ".feather"),
-                ("Crystal-Launcher", "Crystal-Launcher"),
-                ("TLauncher", ".tlauncher"),
-                ("SKlauncher", ".sklauncher"),
-            ] {
-                roots.push((name.to_string(), base.join(rel)));
-            }
-        }
-        if let Ok(profile) = std::env::var("USERPROFILE") {
-            let base = PathBuf::from(profile);
-            for (name, rel) in [
-                (".lunarclient", ".lunarclient"),
-                (".dawn", ".dawn"),
-                (".ogulniega", ".ogulniega"),
-                ("OneClient", "OneClient"),
-                ("liquidlauncher", ".liquidlauncher"),
-                ("CurseForge", r"curseforge\minecraft"),
-            ] {
-                roots.push((name.to_string(), base.join(rel)));
-            }
-        }
+        let appdata = std::env::var("APPDATA").ok().map(PathBuf::from);
+        let profile = std::env::var("USERPROFILE").ok().map(PathBuf::from);
+        windows_launcher_roots(appdata.as_deref(), profile.as_deref())
     }
 
     #[cfg(not(windows))]
     {
-        if let Ok(home) = std::env::var("HOME") {
-            let base = PathBuf::from(home);
-            for (name, rel) in [
-                (".minecraft", ".minecraft"),
-                (".lunarclient", ".lunarclient"),
-                (".dawn", ".dawn"),
-                (".ogulniega", ".ogulniega"),
-                ("OneClient", "OneClient"),
-                ("liquidlauncher", ".liquidlauncher"),
-                (".feather", ".feather"),
-                ("Crystal-Launcher", ".crystal-launcher"),
-                ("TLauncher", ".tlauncher"),
-                ("SKlauncher", ".sklauncher"),
-                ("ModrinthApp", ".local/share/ModrinthApp"),
-                ("ModrinthApp", ".config/ModrinthApp"),
-                ("ModrinthApp", ".local/share/com.modrinth.theseus"),
-                ("PrismLauncher", ".local/share/PrismLauncher"),
-                ("MultiMC", ".local/share/MultiMC"),
-                ("liquidlauncher", ".local/share/liquidlauncher"),
+        match std::env::var("HOME").ok().map(PathBuf::from) {
+            Some(home) => linux_launcher_roots(&home),
+            None => Vec::new(),
+        }
+    }
+}
+
+pub fn windows_launcher_roots(
+    appdata: Option<&Path>,
+    userprofile: Option<&Path>,
+) -> Vec<(String, PathBuf)> {
+    let mut roots = Vec::new();
+
+    if let Some(base) = appdata {
+        for (name, rel) in [
+            (".minecraft", ".minecraft"),
+            (".dawn", ".dawn"),
+            (".ogulniega", ".ogulniega"),
+            ("OneClient", "OneClient"),
+            ("OneClient", "Polyfrost/OneClient"),
+            ("ModrinthApp", "ModrinthApp"),
+            ("ModrinthApp", "com.modrinth.theseus"),
+            ("liquidlauncher", "liquidlauncher"),
+            ("PrismLauncher", "PrismLauncher"),
+            ("MultiMC", "MultiMC"),
+            ("ATLauncher", "ATLauncher"),
+            (".feather", ".feather"),
+            ("Crystal-Launcher", "Crystal-Launcher"),
+            ("TLauncher", ".tlauncher"),
+            ("SKlauncher", ".sklauncher"),
+        ] {
+            roots.push((name.to_string(), base.join(rel)));
+        }
+    }
+
+    if let Some(base) = userprofile {
+        for (name, rel) in [
+            (".lunarclient", ".lunarclient"),
+            (".dawn", ".dawn"),
+            (".ogulniega", ".ogulniega"),
+            ("OneClient", "OneClient"),
+            ("liquidlauncher", ".liquidlauncher"),
+            ("CurseForge", "curseforge/minecraft"),
+        ] {
+            roots.push((name.to_string(), base.join(rel)));
+        }
+    }
+
+    roots
+}
+
+pub fn linux_launcher_roots(home: &Path) -> Vec<(String, PathBuf)> {
+    let mut roots = Vec::new();
+
+    for (name, rel) in [
+        (".minecraft", ".minecraft"),
+        (".lunarclient", ".lunarclient"),
+        (".dawn", ".dawn"),
+        (".ogulniega", ".ogulniega"),
+        ("OneClient", "OneClient"),
+        ("OneClient", ".local/share/Polyfrost/OneClient"),
+        ("liquidlauncher", ".liquidlauncher"),
+        (".feather", ".feather"),
+        ("Crystal-Launcher", ".crystal-launcher"),
+        ("TLauncher", ".tlauncher"),
+        ("SKlauncher", ".sklauncher"),
+        ("ModrinthApp", ".local/share/ModrinthApp"),
+        ("ModrinthApp", ".config/ModrinthApp"),
+        ("ModrinthApp", ".local/share/com.modrinth.theseus"),
+        ("PrismLauncher", ".local/share/PrismLauncher"),
+        ("MultiMC", ".local/share/MultiMC"),
+        ("liquidlauncher", ".local/share/liquidlauncher"),
+    ] {
+        roots.push((name.to_string(), home.join(rel)));
+    }
+
+    let flatpak_root = home.join(".var").join("app");
+    if let Ok(apps) = fs::read_dir(&flatpak_root) {
+        for app in apps.flatten() {
+            let Ok(ft) = app.file_type() else { continue };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
+            }
+            let data_dir = app.path().join("data");
+            if !data_dir.is_dir() {
+                continue;
+            }
+
+            for (name, sub) in [
+                ("ModrinthApp", "ModrinthApp"),
+                ("ModrinthApp", "com.modrinth.theseus"),
+                ("OneClient", "Polyfrost/OneClient"),
             ] {
-                roots.push((name.to_string(), base.join(rel)));
+                let candidate = data_dir.join(sub);
+                if candidate.is_dir() {
+                    roots.push((name.to_string(), candidate));
+                }
+            }
+
+            if let Ok(children) = fs::read_dir(&data_dir) {
+                for child in children.flatten() {
+                    let Ok(cft) = child.file_type() else {
+                        continue;
+                    };
+                    if !cft.is_dir() || cft.is_symlink() {
+                        continue;
+                    }
+                    let child_path = child.path();
+                    if child_path.join("instances").is_dir() {
+                        let launcher_name = child
+                            .file_name()
+                            .to_str()
+                            .unwrap_or("flatpak_launcher")
+                            .to_string();
+                        roots.push((launcher_name, child_path));
+                    }
+                }
             }
         }
     }
@@ -494,5 +557,84 @@ mod tests {
         assert_eq!(history.timeline[1].value, "MainNick");
         assert_eq!(history.timeline[2].value, "play.example.pl:25565");
         assert_eq!(history.timeline[3].event_type, LogEventType::ClientStopping);
+    }
+
+    #[test]
+    fn maps_windows_oneclient_and_linux_plus_flatpak_launcher_paths() {
+        let base = std::env::temp_dir().join(format!("mc_triage_launchers_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let today = Local::now().date_naive();
+
+        let win_appdata = base.join("appdata");
+        let win_oneclient_logs = win_appdata
+            .join("Polyfrost")
+            .join("OneClient")
+            .join("clusters")
+            .join("1.21-pvp")
+            .join("logs");
+        fs::create_dir_all(&win_oneclient_logs).unwrap();
+        fs::write(
+            win_oneclient_logs.join("latest.log"),
+            "[10:00:00] [Render thread/INFO]: Setting user: WinOneClientNick\n",
+        )
+        .unwrap();
+
+        let win_roots = windows_launcher_roots(Some(&win_appdata), None);
+        let win_hist =
+            collect_from_roots(&win_roots, today, Instant::now() + Duration::from_secs(5));
+        assert!(win_hist.detected_launchers.iter().any(|l| l == "OneClient"));
+        assert_eq!(win_hist.observed_nicknames, vec!["WinOneClientNick"]);
+
+        let linux_home = base.join("home");
+        let linux_paths = [
+            (linux_home.join(".minecraft/logs"), "LinuxMcNick"),
+            (
+                linux_home.join(".local/share/PrismLauncher/instances/1.21/minecraft/logs"),
+                "LinuxPrismNick",
+            ),
+            (
+                linux_home.join(".local/share/Polyfrost/OneClient/clusters/main/logs"),
+                "LinuxOneClientNick",
+            ),
+            (
+                linux_home.join(".local/share/ModrinthApp/profiles/ranked/logs"),
+                "LinuxModrinthNick",
+            ),
+            (
+                linux_home.join(
+                    ".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/instances/fp1/minecraft/logs",
+                ),
+                "FlatpakPrismNick",
+            ),
+            (
+                linux_home.join(
+                    ".var/app/com.modrinth.ModrinthApp/data/ModrinthApp/profiles/fp2/logs",
+                ),
+                "FlatpakModrinthNick",
+            ),
+        ];
+
+        for (dir, nick) in &linux_paths {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(
+                dir.join("latest.log"),
+                format!("[10:05:00] [Render thread/INFO]: Setting user: {nick}\n"),
+            )
+            .unwrap();
+        }
+
+        let linux_roots = linux_launcher_roots(&linux_home);
+        let linux_hist =
+            collect_from_roots(&linux_roots, today, Instant::now() + Duration::from_secs(5));
+        let _ = fs::remove_dir_all(&base);
+
+        for (_, nick) in &linux_paths {
+            assert!(
+                linux_hist.observed_nicknames.iter().any(|n| n == nick),
+                "missing nickname {nick} in {:?}",
+                linux_hist.observed_nicknames
+            );
+        }
     }
 }

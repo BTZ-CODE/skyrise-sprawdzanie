@@ -10,7 +10,7 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_DESCRIPTOR,
     FILE_ID_DESCRIPTOR_0, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType, GetFinalPathNameByHandleW, OPEN_EXISTING,
-    OpenFileById,
+    OpenFileById, SYNCHRONIZE,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -86,7 +86,7 @@ pub fn collect_recent_usn_events(
         }
     }
 
-    events.sort_by(|a, b| b.timestamp_utc.cmp(&a.timestamp_utc));
+    let mut events = deduplicate_usn_events(events);
     events.truncate(MAX_USN_EVENTS);
 
     let status = if any_ok {
@@ -235,6 +235,35 @@ fn read_volume_tail(
     Ok(())
 }
 
+pub fn deduplicate_usn_events(mut events: Vec<UsnRecentEvent>) -> Vec<UsnRecentEvent> {
+    events.sort_by_key(|e| e.timestamp_utc);
+
+    let window = chrono::Duration::seconds(1);
+    let mut last_seen: HashMap<(String, String, Vec<String>), DateTime<Utc>> = HashMap::new();
+    let mut deduped = Vec::with_capacity(events.len());
+
+    for ev in events {
+        let path_key = ev
+            .full_path
+            .as_deref()
+            .unwrap_or(&ev.file_name)
+            .to_ascii_lowercase();
+        let key = (ev.volume.to_ascii_lowercase(), path_key, ev.reasons.clone());
+
+        if let Some(&prev_ts) = last_seen.get(&key)
+            && (ev.timestamp_utc - prev_ts) <= window
+        {
+            continue;
+        }
+
+        last_seen.insert(key, ev.timestamp_utc);
+        deduped.push(ev);
+    }
+
+    deduped.sort_by(|a, b| b.timestamp_utc.cmp(&a.timestamp_utc));
+    deduped
+}
+
 fn resolve_parent_dir(vol_handle: HANDLE, parent_frn: u64) -> Option<String> {
     let desc = FILE_ID_DESCRIPTOR {
         dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
@@ -248,7 +277,7 @@ fn resolve_parent_dir(vol_handle: HANDLE, parent_frn: u64) -> Option<String> {
         OpenFileById(
             vol_handle,
             &desc,
-            FILE_READ_ATTRIBUTES.0,
+            FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             FILE_FLAG_BACKUP_SEMANTICS,
@@ -258,13 +287,26 @@ fn resolve_parent_dir(vol_handle: HANDLE, parent_frn: u64) -> Option<String> {
     let _guard = OwnedHandle(dir_handle);
 
     let mut path_buf = vec![0u16; 1024];
-    let len = unsafe { GetFinalPathNameByHandleW(dir_handle, &mut path_buf, FILE_NAME_NORMALIZED) };
-    if len == 0 || (len as usize) >= path_buf.len() {
+    let mut len =
+        unsafe { GetFinalPathNameByHandleW(dir_handle, &mut path_buf, FILE_NAME_NORMALIZED) };
+    if len == 0 {
         return None;
+    }
+    if (len as usize) >= path_buf.len() {
+        path_buf.resize((len as usize) + 1, 0);
+        len = unsafe { GetFinalPathNameByHandleW(dir_handle, &mut path_buf, FILE_NAME_NORMALIZED) };
+        if len == 0 || (len as usize) >= path_buf.len() {
+            return None;
+        }
     }
 
     let raw = String::from_utf16_lossy(&path_buf[..len as usize]);
-    Some(raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string())
+    let clean = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+    };
+    Some(clean)
 }
 
 pub fn parse_usn_record_v2_buffer(buf: &[u8]) -> Vec<ParsedUsnRecord> {
@@ -411,5 +453,43 @@ mod tests {
         assert_eq!(parsed[1].file_name, "cheat.jar");
         assert_eq!(parsed[1].reason, USN_REASON_FILE_DELETE);
         assert_eq!(parsed[1].parent_frn, 42);
+    }
+
+    #[test]
+    fn deduplicates_usn_events_within_one_second_per_path_and_action() {
+        let base = DateTime::from_timestamp(1_765_627_200, 0).unwrap();
+        let ev = |ms_off: i64, path: &str, reasons: &[&str]| UsnRecentEvent {
+            timestamp_utc: base + chrono::Duration::milliseconds(ms_off),
+            volume: "C:".to_string(),
+            file_name: "mod.jar".to_string(),
+            full_path: Some(path.to_string()),
+            reasons: reasons.iter().map(|s| (*s).to_string()).collect(),
+        };
+
+        let raw = vec![
+            ev(100, r"C:\Users\P\mods\mod.jar", &["FILE_CREATE"]),
+            ev(250, r"C:\Users\P\mods\mod.jar", &["FILE_CREATE"]),
+            ev(900, r"C:\Users\P\mods\mod.jar", &["FILE_CREATE"]),
+            ev(500, r"C:\Users\P\mods\mod.jar", &["FILE_DELETE"]),
+            ev(1_500, r"C:\Users\P\mods\mod.jar", &["FILE_CREATE"]),
+        ];
+
+        let deduped = deduplicate_usn_events(raw);
+        assert_eq!(deduped.len(), 3);
+        assert_eq!(
+            deduped[0].timestamp_utc,
+            base + chrono::Duration::milliseconds(1_500)
+        );
+        assert_eq!(deduped[0].reasons, vec!["FILE_CREATE"]);
+        assert_eq!(
+            deduped[1].timestamp_utc,
+            base + chrono::Duration::milliseconds(500)
+        );
+        assert_eq!(deduped[1].reasons, vec!["FILE_DELETE"]);
+        assert_eq!(
+            deduped[2].timestamp_utc,
+            base + chrono::Duration::milliseconds(100)
+        );
+        assert_eq!(deduped[2].reasons, vec!["FILE_CREATE"]);
     }
 }

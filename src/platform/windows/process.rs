@@ -43,10 +43,12 @@ pub fn enumerate_java_processes() -> Result<Vec<RawJavaProcess>, String> {
         if name.eq_ignore_ascii_case("javaw.exe") || name.eq_ignore_ascii_case("java.exe") {
             let pid = entry.th32ProcessID;
             let parent_pid = (entry.th32ParentProcessID != 0).then_some(entry.th32ParentProcessID);
+            let parent_exe_path = parent_pid.and_then(query_exe_path_for_pid);
             let (exe_path, start_time_utc, raw_cmdline) = query_process_details(pid);
             out.push(RawJavaProcess {
                 pid,
                 parent_pid,
+                parent_exe_path,
                 process_name: name,
                 exe_path,
                 start_time_utc,
@@ -60,6 +62,12 @@ pub fn enumerate_java_processes() -> Result<Vec<RawJavaProcess>, String> {
     }
 
     Ok(out)
+}
+
+fn query_exe_path_for_pid(pid: u32) -> Option<PathBuf> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let _guard = OwnedHandle(handle);
+    query_exe_path_from_handle(handle)
 }
 
 fn query_process_details(pid: u32) -> (Option<PathBuf>, Option<DateTime<Utc>>, Option<String>) {

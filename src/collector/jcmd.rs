@@ -9,16 +9,26 @@ use crate::privacy;
 use crate::schema::{JcmdReport, JcmdStatus, PackageHistogramEntry};
 
 const JCMD_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_FILTERED_PACKAGES: usize = 250;
 
 const CORE_PREFIXES: &[&str] = &[
     "java.",
+    "javax.",
     "jdk.",
     "sun.",
-    "javax.",
     "com.sun.",
     "net.minecraft.",
     "com.mojang.",
+    "com.google.",
+    "io.netty.",
     "org.lwjgl.",
+    "org.apache.",
+    "org.slf4j.",
+    "androidx.",
+    "kotlin.",
+    "kotlinx.",
+    "it.unimi.dsi.",
+    "com.ibm.icu.",
 ];
 
 pub fn find_jcmd(java_exe: Option<&Path>) -> Option<PathBuf> {
@@ -263,7 +273,9 @@ pub fn parse_class_histogram(output: &str) -> Vec<PackageHistogramEntry> {
         entry.total_bytes = entry.total_bytes.saturating_add(bytes);
     }
 
-    packages.into_values().collect()
+    let mut out: Vec<PackageHistogramEntry> = packages.into_values().collect();
+    out.truncate(MAX_FILTERED_PACKAGES);
+    out
 }
 
 fn extract_package_prefix(class_name: &str) -> String {
@@ -326,5 +338,55 @@ Total        166460       15716800
         assert_eq!(res[2].class_count, 2);
         assert_eq!(res[2].total_instances, 400);
         assert_eq!(res[2].total_bytes, 32000);
+    }
+
+    #[test]
+    fn filters_standard_library_prefixes_before_250_limit() {
+        let mut lines = String::from(
+            " num     #instances         #bytes  class name (module)\n-------------------------------------------------------\n",
+        );
+        let std_classes = [
+            "java.lang.Object",
+            "javax.swing.JPanel",
+            "jdk.internal.misc.Unsafe",
+            "sun.misc.Unsafe",
+            "com.sun.proxy.Proxy",
+            "net.minecraft.client.Minecraft",
+            "com.mojang.blaze3d.systems.RenderSystem",
+            "com.google.common.collect.ImmutableList",
+            "io.netty.buffer.ByteBuf",
+            "org.lwjgl.glfw.GLFW",
+            "org.apache.logging.log4j.Logger",
+            "org.slf4j.LoggerFactory",
+            "androidx.annotation.Nullable",
+            "kotlin.Unit",
+            "kotlinx.coroutines.Job",
+            "it.unimi.dsi.fastutil.ints.IntArrayList",
+            "com.ibm.icu.text.DateFormat",
+        ];
+        let mut idx = 1usize;
+        for cls in std_classes {
+            lines.push_str(&format!("{idx:>4}:           100           8000  {cls}\n"));
+            idx += 1;
+        }
+        for n in 0..270 {
+            lines.push_str(&format!(
+                "{idx:>4}:            10            800  xyz.custom.pkg{n:03}.Widget\n"
+            ));
+            idx += 1;
+        }
+
+        let res = parse_class_histogram(&lines);
+        assert_eq!(res.len(), 250);
+        assert!(
+            res.iter()
+                .all(|p| p.package_name.starts_with("xyz.custom."))
+        );
+        assert!(
+            !res.iter()
+                .any(|p| p.package_name.starts_with("com.google."))
+        );
+        assert_eq!(res[0].package_name, "xyz.custom.pkg000");
+        assert_eq!(res[249].package_name, "xyz.custom.pkg249");
     }
 }

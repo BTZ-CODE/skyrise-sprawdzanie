@@ -111,6 +111,7 @@ pub fn parse_proc_net_tcp(
             remote_addr,
             remote_port,
             state,
+            resolved_domains: Vec::new(),
         });
     }
 

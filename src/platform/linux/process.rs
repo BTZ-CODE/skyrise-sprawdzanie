@@ -64,6 +64,7 @@ pub fn enumerate_java_processes() -> Result<Vec<RawJavaProcess>, String> {
         let parent_pid = stat_info
             .as_ref()
             .and_then(|s| (s.ppid != 0).then_some(s.ppid));
+        let parent_exe_path = parent_pid.and_then(exe_path_for_pid);
         let start_time_utc = match (boot, stat_info.as_ref()) {
             (Some(b), Some(st)) if clk_tck > 0 => {
                 let ms = (st.start_time_ticks.saturating_mul(1000)) / clk_tck;
@@ -88,6 +89,7 @@ pub fn enumerate_java_processes() -> Result<Vec<RawJavaProcess>, String> {
         out.push(RawJavaProcess {
             pid,
             parent_pid,
+            parent_exe_path,
             process_name,
             exe_path,
             start_time_utc,

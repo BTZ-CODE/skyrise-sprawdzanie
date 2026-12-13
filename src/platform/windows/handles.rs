@@ -13,8 +13,9 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::platform::windows::OwnedHandle;
+use crate::platform::windows::modules::{CatalogContext, verify_file_signature};
 use crate::platform::windows::process::query_exe_path_from_handle;
-use crate::schema::ForeignProcessHandle;
+use crate::schema::{ForeignProcessHandle, SignatureStatus};
 
 const SYSTEM_EXTENDED_HANDLE_INFORMATION: i32 = 64;
 
@@ -86,6 +87,8 @@ pub fn find_foreign_vm_handles(
     let current_proc = unsafe { GetCurrentProcess() };
     let mut results = Vec::new();
     let mut seen = HashSet::new();
+    let mut cat_ctx: Option<CatalogContext> = None;
+    let mut sig_cache: HashMap<String, (SignatureStatus, Option<String>)> = HashMap::new();
 
     for (src_pid, handles) in by_source_pid {
         let Ok(src_proc) = (unsafe {
@@ -133,11 +136,30 @@ pub fn find_foreign_vm_handles(
                 })
                 .clone();
 
+            let (signature_status, signer_subject) = match exe_path.as_deref() {
+                Some(raw_path) => {
+                    let clean = raw_path.strip_prefix(r"\\?\").unwrap_or(raw_path);
+                    let key = clean.to_ascii_lowercase();
+                    let (status, subject) = sig_cache
+                        .entry(key)
+                        .or_insert_with(|| {
+                            let ctx = cat_ctx.get_or_insert_with(CatalogContext::acquire);
+                            let sig = verify_file_signature(clean, ctx);
+                            (sig.status, sig.signer_subject)
+                        })
+                        .clone();
+                    (Some(status), subject)
+                }
+                None => (None, None),
+            };
+
             results.push(ForeignProcessHandle {
                 source_pid: src_pid,
                 source_exe_path: exe_path,
                 target_java_pid: target_pid,
                 granted_access,
+                signature_status,
+                signer_subject,
             });
         }
     }

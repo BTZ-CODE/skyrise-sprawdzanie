@@ -125,8 +125,12 @@ pub fn collect_linux_artifacts(
             .and_then(|bin| bin.parent())
             .map(|root| root.to_string_lossy().into_owned());
 
-        let flagged_fds = proc_mem::inspect_process_fds(pid, start_opt);
-        let unusual_maps = proc_mem::inspect_process_maps(pid, jre_root.as_deref());
+        let maps_content = proc_mem::read_process_maps(pid);
+        let flagged_fds = proc_mem::inspect_process_fds(pid, start_opt, maps_content.as_deref());
+        let unusual_maps = maps_content
+            .as_deref()
+            .map(|c| proc_mem::parse_unusual_maps(c, jre_root.as_deref()))
+            .unwrap_or_default();
         let foreign_mem_openers = mem_openers_by_target.remove(&pid).unwrap_or_default();
 
         process_artifacts.push(LinuxProcessArtifact {

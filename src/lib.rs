@@ -334,6 +334,10 @@ pub async fn collect_report(
 
     net.retained_connections =
         network::find_retained_connections(&net.snapshot_t0, &net.snapshot_t1);
+    if !net.retained_connections.is_empty() {
+        let dns_cache_map = platform::read_local_dns_cache_ip_map();
+        network::attach_resolved_domains(&mut net.retained_connections, &dns_cache_map);
+    }
     let primary_pid =
         network::pick_primary_candidate_pid(&net.retained_connections, &known_target_ips);
     net.other_java_non443_connections =
