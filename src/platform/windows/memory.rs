@@ -396,7 +396,6 @@ mod tests {
         assert_eq!(parsed.timestamp, Some(0x675A_1234));
         assert_eq!(parsed.size_of_image, Some(0x0012_0000));
 
-        // Out-of-bounds e_lfanew nie może spanikować.
         let mut bad = [0u8; 4096];
         bad[0..2].copy_from_slice(b"MZ");
         bad[0x3C..0x40].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());

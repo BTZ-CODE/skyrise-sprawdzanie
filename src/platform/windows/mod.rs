@@ -1,5 +1,6 @@
 pub mod artifacts;
 pub mod dns;
+pub mod extra;
 pub mod handles;
 pub mod memory;
 pub mod modules;
@@ -106,7 +107,6 @@ pub fn os_version() -> String {
     let build = reg_read_string(hkey, "CurrentBuildNumber").unwrap_or_default();
     let ubr = reg_read_u32(hkey, "UBR");
 
-    // Windows 11 nadal trzyma w rejestrze ProductName = "Windows 10 ...".
     if build.parse::<u32>().is_ok_and(|b| b >= 22000) && product.starts_with("Windows 10") {
         product = product.replacen("Windows 10", "Windows 11", 1);
     }

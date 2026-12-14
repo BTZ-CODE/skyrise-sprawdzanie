@@ -1,3 +1,4 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -148,7 +149,6 @@ pub fn parse_proc_stat(content: &str) -> Option<ProcStatInfo> {
     let rest = content.get(rparen + 1..)?.trim_start();
     let fields: Vec<&str> = rest.split_whitespace().collect();
 
-    // Po `(comm)` indeks 0 to pole 3 (`state`), indeks 1 to `ppid`, indeks 19 to pole 22 (`starttime`).
     let ppid = fields.get(1)?.parse::<u32>().ok()?;
     let start_time_ticks = fields.get(19)?.parse::<u64>().ok()?;
 
@@ -190,6 +190,33 @@ pub fn parse_environ_ld_vars(raw: &[u8]) -> (Option<String>, Option<String>) {
 
 pub fn exe_path_for_pid(pid: u32) -> Option<PathBuf> {
     fs::read_link(Path::new("/proc").join(pid.to_string()).join("exe")).ok()
+}
+
+pub fn collect_open_jars_for_pids(java_pids: &HashSet<u32>) -> HashMap<u32, Vec<String>> {
+    let mut out = HashMap::new();
+    for &pid in java_pids {
+        let fd_dir = Path::new("/proc").join(pid.to_string()).join("fd");
+        let Ok(entries) = fs::read_dir(&fd_dir) else {
+            continue;
+        };
+        let mut found = BTreeSet::new();
+        for entry in entries.flatten() {
+            let Ok(target) = fs::read_link(entry.path()) else {
+                continue;
+            };
+            let s = target.to_string_lossy();
+            let clean = s.trim_end_matches(" (deleted)");
+            if privacy::is_forbidden_path(Path::new(clean)) {
+                continue;
+            }
+            let lower = clean.to_ascii_lowercase();
+            if lower.ends_with(".jar") || lower.ends_with(".zip") {
+                found.insert(s.into_owned());
+            }
+        }
+        out.insert(pid, found.into_iter().collect());
+    }
+    out
 }
 
 #[cfg(test)]

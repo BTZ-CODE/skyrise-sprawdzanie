@@ -203,7 +203,6 @@ pub fn list_network_interfaces() -> Result<Vec<NetworkInterfaceEntry>, String> {
         }
         .to_string();
 
-        // Interfejsy WireGuard/TUN często raportują operstate="unknown" mimo działającego ruchu (flags IFF_UP).
         let flags_up = fs::read_to_string(path.join("flags"))
             .ok()
             .and_then(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())

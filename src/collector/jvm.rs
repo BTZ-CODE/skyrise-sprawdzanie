@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -35,7 +35,18 @@ pub struct ParsedJvmArgs {
     pub disable_attach_flag: Option<bool>,
 }
 
-pub async fn inspect_jvm_instance(proc: RawJavaProcess, enable_jcmd: bool) -> JvmInstance {
+struct ModCandidate {
+    path: PathBuf,
+    source: &'static str,
+    is_active: bool,
+    profile_subdir: Option<String>,
+}
+
+pub fn inspect_jvm_instance_without_jcmd(
+    proc: RawJavaProcess,
+    open_jars: Vec<String>,
+    attach_dll_loaded: bool,
+) -> JvmInstance {
     let cmdline_redacted = proc
         .raw_cmdline
         .as_deref()
@@ -64,30 +75,13 @@ pub async fn inspect_jvm_instance(proc: RawJavaProcess, enable_jcmd: bool) -> Jv
         parsed.ichor_local_mod_path.as_deref(),
         parsed.mc_version.as_deref(),
         &parsed.fabric_add_mods,
+        &open_jars,
         proc.start_time_utc,
     );
 
     let resource_packs = game_dir_path
         .as_deref()
         .map(|gd| resourcepacks::collect_resource_packs(gd, proc.start_time_utc));
-
-    let jcmd_report = if !enable_jcmd {
-        Some(JcmdReport {
-            status: JcmdStatus::Disabled,
-            error_detail: None,
-            vm_cmdline_redacted: None,
-            filtered_packages: Vec::new(),
-        })
-    } else if parsed.disable_attach_flag == Some(true) {
-        Some(JcmdReport {
-            status: JcmdStatus::AttachDisabledByFlag,
-            error_detail: None,
-            vm_cmdline_redacted: None,
-            filtered_packages: Vec::new(),
-        })
-    } else {
-        Some(jcmd::inspect_jvm_with_jcmd(proc.pid, proc.exe_path.as_deref()).await)
-    };
 
     JvmInstance {
         pid: proc.pid,
@@ -107,12 +101,36 @@ pub async fn inspect_jvm_instance(proc: RawJavaProcess, enable_jcmd: bool) -> Jv
         agent_flags: parsed.agent_flags,
         bootclasspath_flags: parsed.bootclasspath_flags,
         disable_attach_flag: parsed.disable_attach_flag,
+        attach_dll_loaded,
+        open_jars,
         mods_dir_mtime_utc,
         mods_dir_modified_after_start,
         mods,
         resource_packs,
-        jcmd: jcmd_report,
+        jcmd: None,
     }
+}
+
+pub async fn run_jcmd_for_instance(instance: &mut JvmInstance, enable_jcmd: bool) {
+    let report = if !enable_jcmd {
+        JcmdReport {
+            status: JcmdStatus::Disabled,
+            error_detail: None,
+            vm_cmdline_redacted: None,
+            filtered_packages: Vec::new(),
+        }
+    } else if instance.disable_attach_flag == Some(true) {
+        JcmdReport {
+            status: JcmdStatus::AttachDisabledByFlag,
+            error_detail: None,
+            vm_cmdline_redacted: None,
+            filtered_packages: Vec::new(),
+        }
+    } else {
+        let exe_path = instance.exe_path.as_deref().map(Path::new);
+        jcmd::inspect_jvm_with_jcmd(instance.pid, exe_path).await
+    };
+    instance.jcmd = Some(report);
 }
 
 pub fn parse_jvm_cmdline(cmdline_redacted: &str) -> ParsedJvmArgs {
@@ -125,12 +143,18 @@ pub fn parse_jvm_cmdline(cmdline_redacted: &str) -> ParsedJvmArgs {
 
         if tok == "--gameDir" {
             if let Some(val) = tokens.get(i + 1) {
-                parsed.game_dir = Some(val.clone());
+                let cleaned = clean_arg_path(val);
+                if !cleaned.is_empty() {
+                    parsed.game_dir = Some(cleaned);
+                }
                 i += 2;
                 continue;
             }
         } else if let Some(val) = tok.strip_prefix("--gameDir=") {
-            parsed.game_dir = Some(val.to_string());
+            let cleaned = clean_arg_path(val);
+            if !cleaned.is_empty() {
+                parsed.game_dir = Some(cleaned);
+            }
         } else if tok == "--username" {
             if let Some(val) = tokens.get(i + 1) {
                 parsed.username_arg = Some(val.clone());
@@ -148,16 +172,19 @@ pub fn parse_jvm_cmdline(cmdline_redacted: &str) -> ParsedJvmArgs {
         } else if let Some(val) = tok.strip_prefix("--version=") {
             parsed.mc_version = Some(val.to_string());
         } else if let Some(val) = tok.strip_prefix("-Dfabric.modsFolder=") {
-            if !val.is_empty() {
-                parsed.fabric_mods_folder = Some(val.to_string());
+            let cleaned = clean_arg_path(val);
+            if !cleaned.is_empty() {
+                parsed.fabric_mods_folder = Some(cleaned);
             }
         } else if let Some(val) = tok.strip_prefix("-Dichor.fabric.localModPath=") {
-            if !val.is_empty() {
-                parsed.ichor_local_mod_path = Some(val.to_string());
+            let cleaned = clean_arg_path(val);
+            if !cleaned.is_empty() {
+                parsed.ichor_local_mod_path = Some(cleaned);
             }
         } else if let Some(val) = tok.strip_prefix("-Dfabric.addMods=") {
-            if !val.is_empty() {
-                parsed.fabric_add_mods.push(val.to_string());
+            let cleaned = clean_arg_path(val);
+            if !cleaned.is_empty() {
+                parsed.fabric_add_mods.push(cleaned);
             }
         } else if tok.starts_with("-javaagent:")
             || tok.starts_with("-agentpath:")
@@ -178,19 +205,51 @@ pub fn parse_jvm_cmdline(cmdline_redacted: &str) -> ParsedJvmArgs {
     parsed
 }
 
+fn clean_arg_path(raw: &str) -> String {
+    let mut s = raw.trim();
+    loop {
+        if let Some(inner) = s.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+            s = inner.trim();
+        } else if let Some(inner) = s.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+            s = inner.trim();
+        } else {
+            break;
+        }
+    }
+    s.trim_matches('"').to_string()
+}
+
 pub fn split_command_line(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
 
-    for ch in input.chars() {
+    while let Some(ch) = chars.next() {
         match quote {
-            Some(q) if ch == q => {
-                quote = None;
+            Some('"') => {
+                if ch == '\\' && chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push('"');
+                } else if ch == '"' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
             }
             Some(_) => current.push(ch),
-            None if ch == '"' || ch == '\'' => {
-                quote = Some(ch);
+            None if ch == '"' => {
+                quote = Some('"');
+            }
+            None if ch == '\'' && (current.is_empty() || current.ends_with('=')) => {
+                quote = Some('\'');
             }
             None if ch.is_whitespace() => {
                 if !current.is_empty() {
@@ -214,10 +273,19 @@ pub fn collect_mod_jars(
     ichor_local_mod_path: Option<&str>,
     mc_version: Option<&str>,
     fabric_add_mods: &[String],
+    open_jars: &[String],
     process_start_utc: Option<DateTime<Utc>>,
 ) -> Vec<ModJarInfo> {
     let sep = if cfg!(windows) { ';' } else { ':' };
-    let search_paths = build_mod_search_paths(
+    let open_jar_keys: HashSet<String> = open_jars
+        .iter()
+        .map(|p| canonical_path_key(Path::new(p)))
+        .collect();
+
+    let mods_root = resolve_primary_mods_dir(game_dir, fabric_mods_folder, ichor_local_mod_path)
+        .map(|p| canonical_path_buf(&p));
+
+    let (active_targets, inactive_roots) = build_mod_search_plan(
         game_dir,
         fabric_mods_folder,
         ichor_local_mod_path,
@@ -226,11 +294,10 @@ pub fn collect_mod_jars(
         sep,
     );
 
-    let mut jar_paths: Vec<(PathBuf, &'static str)> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut candidates: BTreeMap<String, ModCandidate> = BTreeMap::new();
 
-    for (target, max_depth, source) in search_paths {
-        if jar_paths.len() >= MAX_MODS_PER_INSTANCE {
+    for (target, max_depth, source) in active_targets {
+        if candidates.len() >= MAX_MODS_PER_INSTANCE {
             break;
         }
         if privacy::assert_safe_read_path(&target).is_err() {
@@ -238,22 +305,89 @@ pub fn collect_mod_jars(
         }
         if target.is_file() {
             if is_jar_file(&target) {
-                push_unique_path(&target, source, &mut seen, &mut jar_paths);
+                insert_candidate(
+                    &target,
+                    source,
+                    true,
+                    mods_root.as_deref(),
+                    &mut candidates,
+                );
             }
         } else if target.is_dir() {
-            walk_mod_dir(&target, 0, max_depth, source, &mut seen, &mut jar_paths);
+            walk_mod_dir(
+                &target,
+                0,
+                max_depth,
+                source,
+                true,
+                mods_root.as_deref(),
+                &open_jar_keys,
+                &mut candidates,
+            );
         }
     }
 
-    jar_paths.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut mods = Vec::with_capacity(jar_paths.len());
-    for (path, source) in jar_paths {
-        if let Ok(mut info) = jars::inspect_jar(&path, process_start_utc) {
-            info.source = source.to_string();
-            mods.push(info);
+    if let Some(ref root) = mods_root {
+        let root_key = normalize_key_from_path(root);
+        for raw_open in open_jars {
+            if candidates.len() >= MAX_MODS_PER_INSTANCE {
+                break;
+            }
+            let open_path = Path::new(raw_open);
+            if !is_jar_file(open_path) || !open_path.is_file() {
+                continue;
+            }
+            if privacy::assert_safe_read_path(open_path).is_err() {
+                continue;
+            }
+            let canon = canonical_path_buf(open_path);
+            let canon_key = normalize_key_from_path(&canon);
+            if is_within_dir_key(&canon_key, &root_key) {
+                insert_candidate(
+                    &canon,
+                    "open_handle",
+                    true,
+                    Some(root.as_path()),
+                    &mut candidates,
+                );
+            }
         }
     }
+
+    for (root_dir, source) in inactive_roots {
+        if candidates.len() >= MAX_MODS_PER_INSTANCE {
+            break;
+        }
+        if !root_dir.is_dir() || privacy::assert_safe_read_path(&root_dir).is_err() {
+            continue;
+        }
+        walk_mod_dir(
+            &root_dir,
+            0,
+            MAX_MODS_DEPTH,
+            source,
+            false,
+            mods_root.as_deref(),
+            &open_jar_keys,
+            &mut candidates,
+        );
+    }
+
+    let inspected_by_key: BTreeMap<String, ModJarInfo> = candidates
+        .into_iter()
+        .filter_map(|(key, cand)| {
+            let mut info =
+                jars::inspect_jar_with_mode(&cand.path, process_start_utc, cand.is_active).ok()?;
+            info.path = clean_display_path(&cand.path);
+            info.source = cand.source.to_string();
+            info.is_active = cand.is_active;
+            info.profile_subdir = cand.profile_subdir;
+            Some((key, info))
+        })
+        .collect();
+
+    let mut mods: Vec<ModJarInfo> = inspected_by_key.into_values().collect();
+    mods.sort_by(|a, b| b.is_active.cmp(&a.is_active).then_with(|| a.path.cmp(&b.path)));
     mods
 }
 
@@ -281,15 +415,17 @@ pub fn is_isolated_launcher_profile(game_dir: &Path) -> bool {
     ISOLATED_MARKERS.iter().any(|m| norm.contains(m))
 }
 
-pub fn build_mod_search_paths(
+#[allow(clippy::type_complexity)]
+fn build_mod_search_plan(
     game_dir: Option<&Path>,
     fabric_mods_folder: Option<&str>,
     ichor_local_mod_path: Option<&str>,
     mc_version: Option<&str>,
     fabric_add_mods: &[String],
     path_sep: char,
-) -> Vec<(PathBuf, usize, &'static str)> {
-    let mut paths = Vec::new();
+) -> (Vec<(PathBuf, usize, &'static str)>, Vec<(PathBuf, &'static str)>) {
+    let mut active = Vec::new();
+    let mut inactive_roots = Vec::new();
     let has_isolated_override = ichor_local_mod_path.is_some() || fabric_mods_folder.is_some();
 
     if let Some(local_mod_path) = ichor_local_mod_path {
@@ -300,20 +436,18 @@ pub fn build_mod_search_paths(
             }
             let dir = resolve_relative(Path::new(entry), game_dir);
             if let Some(active_sub) = find_active_version_subdir(&dir, mc_version) {
-                paths.push((dir, 0, "active_profile"));
-                paths.push((active_sub, MAX_MODS_DEPTH, "active_profile"));
+                active.push((dir, 0, "active_profile"));
+                active.push((active_sub, MAX_MODS_DEPTH, "active_profile"));
             } else {
-                paths.push((dir, MAX_MODS_DEPTH, "active_profile"));
+                active.push((dir, MAX_MODS_DEPTH, "active_profile"));
             }
         }
     }
 
     if let Some(folder) = fabric_mods_folder {
-        paths.push((
-            resolve_relative(Path::new(folder), game_dir),
-            MAX_MODS_DEPTH,
-            "active_profile",
-        ));
+        let dir = resolve_relative(Path::new(folder), game_dir);
+        active.push((dir.clone(), 0, "active_profile"));
+        inactive_roots.push((dir, "active_profile"));
     }
 
     if !has_isolated_override && let Some(gd) = game_dir {
@@ -322,12 +456,14 @@ pub fn build_mod_search_paths(
         } else {
             "game_dir_mods"
         };
-        paths.push((gd.join("mods"), MAX_MODS_DEPTH, source));
+        let mods_dir = gd.join("mods");
+        active.push((mods_dir.clone(), 0, source));
+        inactive_roots.push((mods_dir, source));
     }
 
     for raw in fabric_add_mods {
         for entry in raw.split(path_sep) {
-            let entry = entry.trim();
+            let entry = clean_arg_path(entry);
             if entry.is_empty() {
                 continue;
             }
@@ -341,24 +477,24 @@ pub fn build_mod_search_paths(
                         if line.is_empty() || line.starts_with('#') {
                             continue;
                         }
-                        paths.push((
+                        active.push((
                             resolve_relative(Path::new(line), game_dir),
-                            MAX_MODS_DEPTH,
+                            0,
                             "fabric_add_mods",
                         ));
                     }
                 }
             } else {
-                paths.push((
-                    resolve_relative(Path::new(entry), game_dir),
-                    MAX_MODS_DEPTH,
+                active.push((
+                    resolve_relative(Path::new(&entry), game_dir),
+                    0,
                     "fabric_add_mods",
                 ));
             }
         }
     }
 
-    paths
+    (active, inactive_roots)
 }
 
 fn find_active_version_subdir(dir: &Path, mc_version: Option<&str>) -> Option<PathBuf> {
@@ -427,13 +563,16 @@ fn dir_modified_info(
     (mtime, modified_after)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_mod_dir(
     dir: &Path,
     depth: usize,
     max_depth: usize,
     source: &'static str,
-    seen: &mut HashSet<String>,
-    out: &mut Vec<(PathBuf, &'static str)>,
+    default_active: bool,
+    mods_root: Option<&Path>,
+    open_jar_keys: &HashSet<String>,
+    out: &mut BTreeMap<String, ModCandidate>,
 ) {
     if depth > max_depth || out.len() >= MAX_MODS_PER_INSTANCE {
         return;
@@ -446,11 +585,13 @@ fn walk_mod_dir(
         return;
     };
 
-    for entry in entries.flatten() {
+    let mut sorted_entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    sorted_entries.sort();
+
+    for path in sorted_entries {
         if out.len() >= MAX_MODS_PER_INSTANCE {
             return;
         }
-        let path = entry.path();
         if privacy::assert_safe_read_path(&path).is_err() {
             continue;
         }
@@ -460,12 +601,73 @@ fn walk_mod_dir(
                 .and_then(|s| s.to_str())
                 .is_some_and(|n| n.eq_ignore_ascii_case("dependencies"));
             if !is_dependencies {
-                walk_mod_dir(&path, depth + 1, max_depth, source, seen, out);
+                walk_mod_dir(
+                    &path,
+                    depth + 1,
+                    max_depth,
+                    source,
+                    default_active,
+                    mods_root,
+                    open_jar_keys,
+                    out,
+                );
             }
         } else if path.is_file() && is_jar_file(&path) {
-            push_unique_path(&path, source, seen, out);
+            let key = canonical_path_key(&path);
+            let is_active = default_active || open_jar_keys.contains(&key);
+            insert_candidate(&path, source, is_active, mods_root, out);
         }
     }
+}
+
+fn insert_candidate(
+    path: &Path,
+    source: &'static str,
+    is_active: bool,
+    mods_root: Option<&Path>,
+    out: &mut BTreeMap<String, ModCandidate>,
+) {
+    let canonical = canonical_path_buf(path);
+    let key = normalize_key_from_path(&canonical);
+    let profile_subdir = compute_profile_subdir(&canonical, mods_root);
+
+    if let Some(existing) = out.get_mut(&key) {
+        if is_active && !existing.is_active {
+            existing.is_active = true;
+        }
+        if existing.profile_subdir.is_none() {
+            existing.profile_subdir = profile_subdir;
+        }
+        return;
+    }
+
+    out.insert(
+        key,
+        ModCandidate {
+            path: canonical,
+            source,
+            is_active,
+            profile_subdir,
+        },
+    );
+}
+
+fn compute_profile_subdir(canonical_jar: &Path, mods_root: Option<&Path>) -> Option<String> {
+    let root = mods_root?;
+    let rel = canonical_jar.strip_prefix(root).ok()?;
+    let mut comps = rel.components();
+    let first = comps.next()?;
+    comps.next()?;
+    first.as_os_str().to_str().map(ToOwned::to_owned)
+}
+
+fn is_within_dir_key(path_key: &str, dir_key: &str) -> bool {
+    let dir_trimmed = dir_key.trim_end_matches(['\\', '/']);
+    if !path_key.starts_with(dir_trimmed) {
+        return false;
+    }
+    let rest = &path_key[dir_trimmed.len()..];
+    rest.starts_with('\\') || rest.starts_with('/')
 }
 
 fn is_jar_file(path: &Path) -> bool {
@@ -474,21 +676,30 @@ fn is_jar_file(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
 }
 
-fn push_unique_path(
-    path: &Path,
-    source: &'static str,
-    seen: &mut HashSet<String>,
-    out: &mut Vec<(PathBuf, &'static str)>,
-) {
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let key = if cfg!(windows) {
-        canonical.to_string_lossy().to_ascii_lowercase()
+fn canonical_path_buf(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn clean_display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
     } else {
-        canonical.to_string_lossy().into_owned()
-    };
-    if seen.insert(key) {
-        out.push((path.to_path_buf(), source));
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
     }
+}
+
+fn normalize_key_from_path(path: &Path) -> String {
+    let clean = clean_display_path(path);
+    if cfg!(windows) {
+        clean.to_ascii_lowercase()
+    } else {
+        clean
+    }
+}
+
+pub fn canonical_path_key(path: &Path) -> String {
+    normalize_key_from_path(&canonical_path_buf(path))
 }
 
 #[cfg(test)]
@@ -524,7 +735,7 @@ mod tests {
             r#"-Dfabric.modsFolder=custom_mods "#,
             r#"-Dfabric.addMods="mods/1.21.4-sodium;C:\extra\one.jar;@modlist.txt" "#,
             r#"net.minecraft.client.main.Main --username PlayerOne "#,
-            r#"--gameDir "C:\Users\Test\AppData\Roaming\.minecraft" "#,
+            r#"--gameDir "C:\Users\O'Brien\AppData\Roaming\ModrinthApp\profiles\Fabric 1.21.4 (2)" "#,
             r#"--accessToken eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.c2lnbmF0dXJlMTIzNDU2"#
         );
 
@@ -534,7 +745,7 @@ mod tests {
         let parsed = parse_jvm_cmdline(&redacted);
         assert_eq!(
             parsed.game_dir.as_deref(),
-            Some(r"C:\Users\Test\AppData\Roaming\.minecraft")
+            Some(r"C:\Users\O'Brien\AppData\Roaming\ModrinthApp\profiles\Fabric 1.21.4 (2)")
         );
         assert_eq!(parsed.username_arg.as_deref(), Some("PlayerOne"));
         assert_eq!(parsed.fabric_mods_folder.as_deref(), Some("custom_mods"));
@@ -548,6 +759,16 @@ mod tests {
             vec![r"-Xbootclasspath/a:C:\boot.jar"]
         );
         assert_eq!(parsed.disable_attach_flag, Some(true));
+    }
+
+    #[test]
+    fn strips_quotes_from_gamedir_with_equals_spaces_and_parens() {
+        let raw = r#"javaw.exe --gameDir="C:\Users\Test\AppData\Roaming\ModrinthApp\profiles\Fabric 1.21.4 (2)" --username Nick"#;
+        let parsed = parse_jvm_cmdline(raw);
+        assert_eq!(
+            parsed.game_dir.as_deref(),
+            Some(r"C:\Users\Test\AppData\Roaming\ModrinthApp\profiles\Fabric 1.21.4 (2)")
+        );
     }
 
     #[test]
@@ -610,6 +831,7 @@ mod tests {
             Some(&lunar_mods_dir.to_string_lossy()),
             Some("26.1"),
             &[add_mods_arg],
+            &[],
             Some(process_start),
         );
         let _ = fs::remove_dir_all(&base);
@@ -628,6 +850,7 @@ mod tests {
             ]
         );
         assert!(mods.iter().all(|m| m.modified_after_start == Some(true)));
+        assert!(mods.iter().all(|m| m.is_active));
         let active_ids: Vec<&str> = mods
             .iter()
             .filter(|m| m.source == "active_profile")
@@ -659,11 +882,13 @@ mod tests {
             Some(&lunar_mods.to_string_lossy()),
             None,
             &[],
+            &[],
             None,
         );
         assert_eq!(lunar_res.len(), 1);
         assert_eq!(lunar_res[0].mod_id.as_deref(), Some("lunar_mod"));
         assert_eq!(lunar_res[0].source, "active_profile");
+        assert!(lunar_res[0].is_active);
 
         let mr_dup = modrinth_prof.join("mods").join("mr_mod.jar");
         let mr_res = collect_mod_jars(
@@ -672,17 +897,85 @@ mod tests {
             None,
             None,
             &[mr_dup.to_string_lossy().into_owned()],
+            &[],
             None,
         );
         assert_eq!(mr_res.len(), 1);
         assert_eq!(mr_res[0].mod_id.as_deref(), Some("mr_mod"));
         assert_eq!(mr_res[0].source, "active_profile");
+        assert!(mr_res[0].is_active);
 
-        let vanilla_res = collect_mod_jars(Some(&global_mc), None, None, None, &[], None);
+        let vanilla_res = collect_mod_jars(Some(&global_mc), None, None, None, &[], &[], None);
         assert_eq!(vanilla_res.len(), 1);
         assert_eq!(vanilla_res[0].mod_id.as_deref(), Some("global_only"));
         assert_eq!(vanilla_res[0].source, "game_dir_mods");
+        assert!(vanilla_res[0].is_active);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn marks_only_active_mods_and_keeps_duplicate_filenames_distinct() {
+        let base =
+            std::env::temp_dir().join(format!("mc_triage_dup_active_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let root_jar = base.join("mods").join("root.jar");
+        let active_add_jar = base.join("mods").join("1.21.4-sodium").join("sodium.jar");
+        let open_handle_jar = base.join("mods").join("1.21.4-extra").join("helper.jar");
+        let inactive_dup_jar = base.join("mods").join("1.20.1-vulkan").join("sodium.jar");
+
+        create_minimal_jar(&root_jar, "root_mod");
+        create_minimal_jar(&active_add_jar, "sodium_new_1214");
+        create_minimal_jar(&open_handle_jar, "opened_mod");
+        create_minimal_jar(&inactive_dup_jar, "sodium_old_1201_longer_payload");
+
+        let mods = collect_mod_jars(
+            Some(&base),
+            None,
+            None,
+            Some("1.21.4"),
+            &["mods/1.21.4-sodium".to_string()],
+            &[open_handle_jar.to_string_lossy().into_owned()],
+            None,
+        );
+        let _ = fs::remove_dir_all(&base);
+
+        assert_eq!(mods.len(), 4);
+
+        let root = mods.iter().find(|m| m.mod_id.as_deref() == Some("root_mod")).unwrap();
+        assert!(root.is_active);
+        assert!(root.profile_subdir.is_none());
+        assert!(root.jar_info.is_some());
+
+        let new_sodium = mods
+            .iter()
+            .find(|m| m.mod_id.as_deref() == Some("sodium_new_1214"))
+            .unwrap();
+        assert!(new_sodium.is_active);
+        assert_eq!(new_sodium.profile_subdir.as_deref(), Some("1.21.4-sodium"));
+        assert!(new_sodium.jar_info.is_some());
+
+        let opened = mods
+            .iter()
+            .find(|m| m.mod_id.as_deref() == Some("opened_mod"))
+            .unwrap();
+        assert!(opened.is_active);
+        assert_eq!(opened.profile_subdir.as_deref(), Some("1.21.4-extra"));
+        assert!(opened.jar_info.is_some());
+
+        let old_sodium = mods
+            .iter()
+            .find(|m| m.mod_id.as_deref() == Some("sodium_old_1201_longer_payload"))
+            .unwrap();
+        assert!(!old_sodium.is_active);
+        assert_eq!(old_sodium.profile_subdir.as_deref(), Some("1.20.1-vulkan"));
+        assert!(old_sodium.jar_info.is_none());
+
+        assert_eq!(new_sodium.file_name, "sodium.jar");
+        assert_eq!(old_sodium.file_name, "sodium.jar");
+        assert_ne!(new_sodium.path, old_sodium.path);
+        assert_ne!(new_sodium.sha256, old_sodium.sha256);
+        assert_ne!(new_sodium.size_bytes, old_sodium.size_bytes);
     }
 }

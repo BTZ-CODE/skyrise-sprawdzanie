@@ -8,7 +8,8 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS,
+    ERROR_ACCESS_DENIED, ERROR_EVT_CHANNEL_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_NO_MORE_ITEMS,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -40,8 +41,10 @@ use crate::schema::{
 const GENERIC_READ_ACCESS: u32 = 0x8000_0000;
 const WATCHED_SERVICES: &[&str] = &["DPS", "PcaSvc", "SysMain", "DiagTrack", "EventLog"];
 
-const MIN_SANE_USN_YEAR: i64 = 946_684_800; // 2000-01-01
-const MAX_SANE_USN_YEAR: i64 = 4_102_444_800; // 2100-01-01
+const MIN_SANE_USN_YEAR: i64 = 946_684_800;
+const MAX_SANE_USN_YEAR: i64 = 4_102_444_800;
+const MAX_USB_EVENTS_PER_CHANNEL: usize = 30;
+const MAX_EVENT_DETAIL_LEN: usize = 256;
 
 struct EvtHandleGuard(EVT_HANDLE);
 
@@ -198,7 +201,7 @@ pub fn query_tampering_events() -> (Vec<WindowsEventEntry>, Vec<CollectorDiagnos
 
     for (channel, xpath, fallback_id) in queries {
         let t = Instant::now();
-        match query_event_channel(channel, xpath, fallback_id) {
+        match query_event_channel(channel, xpath, fallback_id, 5) {
             Ok(mut list) => {
                 let count = list.len();
                 entries.append(&mut list);
@@ -224,10 +227,64 @@ pub fn query_tampering_events() -> (Vec<WindowsEventEntry>, Vec<CollectorDiagnos
     (entries, diagnostics)
 }
 
+pub fn query_usb_events() -> (Vec<WindowsEventEntry>, Vec<CollectorDiagnostic>) {
+    let queries = [
+        (
+            "Microsoft-Windows-DriverFrameworks-UserMode/Operational",
+            "*[System[(EventID=2100 or EventID=2102) and TimeCreated[timediff(@SystemTime) <= 3600000]]]",
+            2100u32,
+            "windows.usb.driverframeworks",
+        ),
+        (
+            "Microsoft-Windows-Kernel-PnP/Configuration",
+            "*[System[(EventID=20001 or EventID=20003) and TimeCreated[timediff(@SystemTime) <= 3600000]]]",
+            20001u32,
+            "windows.usb.kernel_pnp",
+        ),
+        (
+            "System",
+            "*[System[(EventID=20001 or EventID=20003 or EventID=2100 or EventID=2102) and TimeCreated[timediff(@SystemTime) <= 3600000]]]",
+            20001u32,
+            "windows.usb.system",
+        ),
+    ];
+
+    let mut entries = Vec::new();
+    let mut diagnostics = Vec::new();
+
+    for (channel, xpath, fallback_id, mod_name) in queries {
+        let t = Instant::now();
+        match query_event_channel(channel, xpath, fallback_id, MAX_USB_EVENTS_PER_CHANNEL) {
+            Ok(mut list) => {
+                let count = list.len();
+                entries.append(&mut list);
+                diagnostics.push(CollectorDiagnostic {
+                    module: mod_name.to_string(),
+                    status: CollectorStatus::Ok,
+                    duration_ms: t.elapsed().as_millis() as u64,
+                    detail: Some(format!("zdarzenia: {count}")),
+                });
+            }
+            Err((status, msg)) => {
+                diagnostics.push(CollectorDiagnostic {
+                    module: mod_name.to_string(),
+                    status,
+                    duration_ms: t.elapsed().as_millis() as u64,
+                    detail: Some(msg),
+                });
+            }
+        }
+    }
+
+    entries.sort_by(|a, b| b.timestamp_utc.cmp(&a.timestamp_utc));
+    (entries, diagnostics)
+}
+
 fn query_event_channel(
     channel: &str,
     xpath: &str,
     fallback_id: u32,
+    max_events: usize,
 ) -> Result<Vec<WindowsEventEntry>, (CollectorStatus, String)> {
     let wchannel = to_wide(channel);
     let wxpath = to_wide(xpath);
@@ -244,6 +301,8 @@ fn query_event_channel(
     .map_err(|e| {
         let status = if e.code() == ERROR_ACCESS_DENIED.to_hresult() {
             CollectorStatus::PermissionDenied
+        } else if e.code() == ERROR_EVT_CHANNEL_NOT_FOUND.to_hresult() {
+            CollectorStatus::Unavailable
         } else {
             CollectorStatus::Error
         };
@@ -251,24 +310,29 @@ fn query_event_channel(
     })?;
     let _query_guard = EvtHandleGuard(query);
 
-    let mut raw_events = [0isize; 5];
-    let mut returned = 0u32;
-
-    if let Err(e) = unsafe { EvtNext(query, &mut raw_events, 2000, 0, &mut returned) } {
-        if e.code() == ERROR_NO_MORE_ITEMS.to_hresult() {
-            return Ok(Vec::new());
-        }
-        return Err((CollectorStatus::Error, e.to_string()));
-    }
-
     let mut out = Vec::new();
-    for &raw_handle in &raw_events[..returned as usize] {
-        let evt = EVT_HANDLE(raw_handle);
-        let _evt_guard = EvtHandleGuard(evt);
-        if let Some(xml) = render_event_xml(evt)
-            && let Some(parsed) = parse_event_xml(channel, &xml, fallback_id)
-        {
-            out.push(parsed);
+    let mut raw_events = [0isize; 16];
+
+    while out.len() < max_events {
+        let want = (max_events - out.len()).min(raw_events.len());
+        let mut returned = 0u32;
+        if let Err(e) = unsafe { EvtNext(query, &mut raw_events[..want], 2000, 0, &mut returned) } {
+            if e.code() == ERROR_NO_MORE_ITEMS.to_hresult() {
+                break;
+            }
+            return Err((CollectorStatus::Error, e.to_string()));
+        }
+        if returned == 0 {
+            break;
+        }
+        for &raw_handle in &raw_events[..returned as usize] {
+            let evt = EVT_HANDLE(raw_handle);
+            let _evt_guard = EvtHandleGuard(evt);
+            if let Some(xml) = render_event_xml(evt)
+                && let Some(parsed) = parse_event_xml(channel, &xml, fallback_id)
+            {
+                out.push(parsed);
+            }
         }
     }
 
@@ -318,6 +382,15 @@ static TIME_CREATED_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"<TimeCreated[^>]*\bSystemTime=['"]([^'"]+)['"]"#).unwrap());
 static EVENT_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"<EventID[^>]*>(\d+)</EventID>"#).unwrap());
+static DEVICE_DETAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"<(?:DeviceInstanceId|InstanceId|DriverName|DeviceName)>([^<]+)</(?:DeviceInstanceId|InstanceId|DriverName|DeviceName)>"#,
+    )
+    .unwrap()
+});
+static EVENT_DATA_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"<Data\s+Name=['"](?:DeviceInstanceId|DeviceName|DriverName|InstanceId)['"][^>]*>([^<]+)</Data>"#).unwrap()
+});
 
 fn parse_event_xml(channel: &str, xml: &str, fallback_id: u32) -> Option<WindowsEventEntry> {
     let time_str = TIME_CREATED_RE.captures(xml)?.get(1)?.as_str();
@@ -335,12 +408,31 @@ fn parse_event_xml(channel: &str, xml: &str, fallback_id: u32) -> Option<Windows
         .and_then(|m| m.as_str().parse::<u32>().ok())
         .unwrap_or(fallback_id);
 
+    let detail = DEVICE_DETAIL_RE
+        .captures(xml)
+        .or_else(|| EVENT_DATA_RE.captures(xml))
+        .and_then(|c| c.get(1))
+        .map(|m| truncate_detail(m.as_str().trim()))
+        .filter(|s| !s.is_empty());
+
     Some(WindowsEventEntry {
         channel: channel.to_string(),
         provider,
         event_id,
         timestamp_utc,
+        detail,
     })
+}
+
+fn truncate_detail(s: &str) -> String {
+    if s.len() <= MAX_EVENT_DETAIL_LEN {
+        return s.to_string();
+    }
+    let mut end = MAX_EVENT_DETAIL_LEN;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
 }
 
 pub fn query_watched_services() -> Result<Vec<WindowsServiceInfo>, String> {
@@ -471,15 +563,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_rendered_event_log_xml() {
+    fn parses_rendered_event_log_xml_and_usb_detail() {
         let xml = r#"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Ntfs'/><EventID>3079</EventID><TimeCreated SystemTime='2026-12-13T11:22:33.1234567Z'/></System></Event>"#;
         let entry = parse_event_xml("Application", xml, 3079).unwrap();
         assert_eq!(entry.channel, "Application");
         assert_eq!(entry.provider, "Microsoft-Windows-Ntfs");
         assert_eq!(entry.event_id, 3079);
+        assert!(entry.detail.is_none());
         assert_eq!(
             entry.timestamp_utc.to_rfc3339(),
             "2026-12-13T11:22:33.123456700+00:00"
+        );
+
+        let usb_xml = r#"<Event><System><Provider Name='Microsoft-Windows-DriverFrameworks-UserMode'/><EventID>2100</EventID><TimeCreated SystemTime='2026-12-14T18:10:00Z'/></System><UserData><UMDFHostDeviceRequest><InstanceId>USB\VID_046D&amp;PID_C08B\1234</InstanceId></UMDFHostDeviceRequest></UserData></Event>"#;
+        let usb = parse_event_xml(
+            "Microsoft-Windows-DriverFrameworks-UserMode/Operational",
+            usb_xml,
+            2100,
+        )
+        .unwrap();
+        assert_eq!(usb.event_id, 2100);
+        assert_eq!(
+            usb.detail.as_deref(),
+            Some(r"USB\VID_046D&amp;PID_C08B\1234")
         );
     }
 }

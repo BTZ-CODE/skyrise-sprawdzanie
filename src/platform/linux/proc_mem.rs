@@ -54,24 +54,22 @@ pub fn inspect_process_fds(
         let mut deleted_jar_info = None;
         if is_deleted {
             let clean_target = target.trim_end_matches(" (deleted)");
-            if clean_target.to_ascii_lowercase().ends_with(".jar") {
-                // Sprawdzamy metadata().is_file() przed open(), żeby nigdy nie zawisnąć na FIFO/pipe.
-                if fs::metadata(&fd_path).is_ok_and(|m| m.is_file())
-                    && let Ok(file) = File::open(&fd_path)
-                {
-                    let file_name = Path::new(clean_target)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("deleted.jar")
-                        .to_string();
-                    deleted_jar_info = jars::inspect_jar_from_file(
-                        file,
-                        target.clone(),
-                        file_name,
-                        process_start_utc,
-                    )
-                    .ok();
-                }
+            if clean_target.to_ascii_lowercase().ends_with(".jar")
+                && fs::metadata(&fd_path).is_ok_and(|m| m.is_file())
+                && let Ok(file) = File::open(&fd_path)
+            {
+                let file_name = Path::new(clean_target)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("deleted.jar")
+                    .to_string();
+                deleted_jar_info = jars::inspect_jar_from_file(
+                    file,
+                    target.clone(),
+                    file_name,
+                    process_start_utc,
+                )
+                .ok();
             }
         }
 

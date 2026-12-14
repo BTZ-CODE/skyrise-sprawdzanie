@@ -325,8 +325,6 @@ fn verify_via_catalog(path: &str, hcatadmin: isize) -> Option<(Option<String>, O
 
     let member_tag_wide = to_wide(&hex::encode_upper(&hash));
 
-    // CryptCATAdminEnumCatalogFromHash samo zwalnia poprzedni uchwyt przekazany w `prev`,
-    // więc ręcznie zwalniamy tylko ostatni zwrócony kontekst katalogu.
     let mut prev = 0isize;
     loop {
         let hcatinfo =
@@ -354,7 +352,6 @@ fn verify_via_catalog(path: &str, hcatadmin: isize) -> Option<(Option<String>, O
             pbCalculatedFileHash: hash.as_mut_ptr(),
             cbCalculatedFileHash: hash.len() as u32,
             pcCatalogContext: std::ptr::null_mut(),
-            // Bez hCatAdmin WinVerifyTrust zakłada SHA-1 i odrzuca katalogi SHA-256.
             hCatAdmin: hcatadmin,
         };
 

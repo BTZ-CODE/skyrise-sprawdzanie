@@ -13,7 +13,13 @@ use windows::core::{BOOL, PCSTR, PCWSTR};
 use crate::platform::windows::tcp::ipv6_or_mapped_from_bytes;
 use crate::platform::windows::to_wide;
 
-const MAX_DNS_CACHE_QUERIES: usize = 2000;
+const MAX_DNS_CACHE_DOMAINS: usize = 2000;
+
+#[derive(Debug, Default)]
+pub struct DnsCacheSnapshot {
+    pub domains: Vec<String>,
+    pub ip_map: HashMap<String, Vec<String>>,
+}
 
 #[repr(C)]
 struct DnsCacheEntry {
@@ -38,17 +44,17 @@ impl Drop for OwnedLibrary {
     }
 }
 
-pub fn read_dns_cache_ip_map() -> HashMap<String, Vec<String>> {
+pub fn read_dns_cache() -> DnsCacheSnapshot {
     let dll_name = to_wide("dnsapi.dll");
     let Ok(module) = (unsafe { LoadLibraryW(PCWSTR(dll_name.as_ptr())) }) else {
-        return HashMap::new();
+        return DnsCacheSnapshot::default();
     };
     let _lib_guard = OwnedLibrary(module);
 
     let Some(proc_addr) =
         (unsafe { GetProcAddress(module, PCSTR(c"DnsGetCacheDataTable".as_ptr().cast())) })
     else {
-        return HashMap::new();
+        return DnsCacheSnapshot::default();
     };
 
     let get_table: DnsGetCacheDataTableFn = unsafe { std::mem::transmute(proc_addr) };
@@ -56,9 +62,10 @@ pub fn read_dns_cache_ip_map() -> HashMap<String, Vec<String>> {
     let mut head: *mut DnsCacheEntry = std::ptr::null_mut();
     let ok = unsafe { get_table(&mut head) };
     if !ok.as_bool() || head.is_null() {
-        return HashMap::new();
+        return DnsCacheSnapshot::default();
     }
 
+    let mut all_domains: BTreeSet<String> = BTreeSet::new();
     let mut queries: Vec<(String, u16)> = Vec::new();
     let mut seen_queries: HashSet<(String, u16)> = HashSet::new();
 
@@ -67,13 +74,19 @@ pub fn read_dns_cache_ip_map() -> HashMap<String, Vec<String>> {
         let (next, name_ptr, rec_type) = unsafe { ((*cur).next, (*cur).name, (*cur).record_type) };
 
         if !name_ptr.is_null()
-            && (rec_type == DNS_TYPE_A.0 || rec_type == DNS_TYPE_AAAA.0)
-            && queries.len() < MAX_DNS_CACHE_QUERIES
             && let Some(name) = wide_ptr_to_string(name_ptr)
         {
             let normalized = name.trim().trim_end_matches('.').to_ascii_lowercase();
-            if !normalized.is_empty() && seen_queries.insert((normalized.clone(), rec_type)) {
-                queries.push((normalized, rec_type));
+            if !normalized.is_empty() {
+                if all_domains.len() < MAX_DNS_CACHE_DOMAINS {
+                    all_domains.insert(normalized.clone());
+                }
+                if (rec_type == DNS_TYPE_A.0 || rec_type == DNS_TYPE_AAAA.0)
+                    && queries.len() < MAX_DNS_CACHE_DOMAINS
+                    && seen_queries.insert((normalized.clone(), rec_type))
+                {
+                    queries.push((normalized, rec_type));
+                }
             }
         }
 
@@ -92,10 +105,19 @@ pub fn read_dns_cache_ip_map() -> HashMap<String, Vec<String>> {
         query_cached_ips(&domain, rec_type, &mut ip_to_domains);
     }
 
-    ip_to_domains
+    let ip_map = ip_to_domains
         .into_iter()
         .map(|(ip, set)| (ip, set.into_iter().collect()))
-        .collect()
+        .collect();
+
+    DnsCacheSnapshot {
+        domains: all_domains.into_iter().collect(),
+        ip_map,
+    }
+}
+
+pub fn read_dns_cache_ip_map() -> HashMap<String, Vec<String>> {
+    read_dns_cache().ip_map
 }
 
 fn query_cached_ips(
@@ -171,6 +193,8 @@ mod tests {
 
     #[test]
     fn reads_local_dns_cache_without_error() {
-        let _map = read_dns_cache_ip_map();
+        let snap = read_dns_cache();
+        let _ = snap.domains.len();
+        let _ = snap.ip_map.len();
     }
 }

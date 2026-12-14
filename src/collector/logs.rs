@@ -13,9 +13,10 @@ use crate::privacy;
 use crate::schema::{LogEventType, LogTimelineEvent, SessionHistorySection};
 
 const MAX_SEARCH_DEPTH: usize = 4;
-const SEARCH_BUDGET: Duration = Duration::from_secs(2);
+const SEARCH_BUDGET: Duration = Duration::from_secs(3);
 const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_TIMELINE_EVENTS: usize = 1000;
+const MAX_TIMELINE_EVENTS: usize = 1500;
+const MAX_ACTIVE_GZ_FILES: usize = 20;
 
 const SKIP_DIRS: &[&str] = &[
     "assets",
@@ -31,6 +32,13 @@ const SKIP_DIRS: &[&str] = &[
     "crash-reports",
     "screenshots",
     "cache",
+    "caches",
+    "meta",
+    "objects",
+    "indexes",
+    "datapacks",
+    "schematics",
+    "replay_recordings",
     "webcache",
     "gpu_cache",
     "code cache",
@@ -39,14 +47,14 @@ const SKIP_DIRS: &[&str] = &[
 ];
 
 static TIME_PREFIX_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\[(\d{2}:\d{2}:\d{2})\]").unwrap());
+    LazyLock::new(|| Regex::new(r"^\[(?:[^\]]*\s)?(\d{2}:\d{2}:\d{2})(?:\.\d+)?\]").unwrap());
 
 static SETTING_USER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"Setting user:\s*([A-Za-z0-9_]{1,32})\b").unwrap());
 
 static CONNECTING_TO_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)Connecting to\s+((?:localhost|\[[0-9a-f:]+\]|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)\.?)(?:,\s*|:)(\d{1,5})\b",
+        r"(?i)Connecting to\s+((?:localhost|\[[0-9a-f:]+\]|[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)+)\.?)(?:/[0-9a-f.:]+)?(?:,\s*|:)(\d{1,5})\b",
     )
     .unwrap()
 });
@@ -57,17 +65,11 @@ static GZ_DATE_RE: LazyLock<Regex> =
 pub fn collect_session_history(extra_game_dirs: &[PathBuf]) -> SessionHistorySection {
     let today = Local::now().date_naive();
     let deadline = Instant::now() + SEARCH_BUDGET;
-
-    let mut roots: Vec<(String, PathBuf)> = extra_game_dirs
-        .iter()
-        .map(|p| ("active_game_dir".to_string(), p.clone()))
-        .collect();
-    roots.extend(known_launcher_roots());
-
-    collect_from_roots(&roots, today, deadline)
+    collect_with_active_and_roots(extra_game_dirs, &known_launcher_roots(), today, deadline)
 }
 
-pub fn collect_from_roots(
+pub fn collect_with_active_and_roots(
+    active_game_dirs: &[PathBuf],
     roots: &[(String, PathBuf)],
     today: NaiveDate,
     deadline: Instant,
@@ -77,8 +79,43 @@ pub fn collect_from_roots(
     let mut timeline = Vec::new();
     let mut visited_log_dirs = HashSet::new();
 
+    for game_dir in active_game_dirs {
+        if !game_dir.is_dir() || privacy::assert_safe_read_path(game_dir).is_err() {
+            continue;
+        }
+        let launcher_label = infer_launcher_label(game_dir);
+        detected_launchers.insert(launcher_label.clone());
+
+        let direct_logs = game_dir.join("logs");
+        if direct_logs.is_dir() && privacy::assert_safe_read_path(&direct_logs).is_ok() {
+            let canonical = fs::canonicalize(&direct_logs).unwrap_or_else(|_| direct_logs.clone());
+            if visited_log_dirs.insert(canonical) {
+                scan_active_log_dir(
+                    &direct_logs,
+                    &launcher_label,
+                    today,
+                    &mut observed_nicknames,
+                    &mut timeline,
+                );
+            }
+            let blclient = direct_logs.join("blclient");
+            if blclient.is_dir() && privacy::assert_safe_read_path(&blclient).is_ok() {
+                let canonical_bl = fs::canonicalize(&blclient).unwrap_or_else(|_| blclient.clone());
+                if visited_log_dirs.insert(canonical_bl) {
+                    scan_active_log_dir(
+                        &blclient,
+                        &launcher_label,
+                        today,
+                        &mut observed_nicknames,
+                        &mut timeline,
+                    );
+                }
+            }
+        }
+    }
+
     for (launcher, root) in roots {
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || timeline.len() >= MAX_TIMELINE_EVENTS {
             break;
         }
         if !root.is_dir() || privacy::assert_safe_read_path(root).is_err() {
@@ -116,6 +153,43 @@ pub fn collect_from_roots(
         observed_nicknames: observed_nicknames.into_iter().collect(),
         timeline,
     }
+}
+
+pub fn collect_from_roots(
+    roots: &[(String, PathBuf)],
+    today: NaiveDate,
+    deadline: Instant,
+) -> SessionHistorySection {
+    collect_with_active_and_roots(&[], roots, today, deadline)
+}
+
+fn infer_launcher_label(game_dir: &Path) -> String {
+    let norm = format!(
+        "/{}/",
+        game_dir
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_ascii_lowercase()
+    );
+    for (marker, label) in [
+        ("/modrinthapp/", "ModrinthApp"),
+        ("/com.modrinth.theseus/", "ModrinthApp"),
+        ("/prismlauncher/", "PrismLauncher"),
+        ("/multimc/", "MultiMC"),
+        ("/.ogulniega/", ".ogulniega"),
+        ("/.lunarclient/", ".lunarclient"),
+        ("/.feather/", ".feather"),
+        ("/oneclient/", "OneClient"),
+        ("/curseforge/", "CurseForge"),
+        ("/atlauncher/", "ATLauncher"),
+        ("/.minecraft/", ".minecraft"),
+    ] {
+        if norm.contains(marker) {
+            return label.to_string();
+        }
+    }
+    "active_game_dir".to_string()
 }
 
 fn find_log_dirs(dir: &Path, depth: usize, deadline: Instant, out: &mut Vec<PathBuf>) {
@@ -164,6 +238,58 @@ fn find_log_dirs(dir: &Path, depth: usize, deadline: Instant, out: &mut Vec<Path
     }
 }
 
+fn scan_active_log_dir(
+    log_dir: &Path,
+    launcher: &str,
+    today: NaiveDate,
+    nicknames: &mut BTreeSet<String>,
+    timeline: &mut Vec<LogTimelineEvent>,
+) {
+    let Ok(entries) = fs::read_dir(log_dir) else {
+        return;
+    };
+
+    let mut latest_file: Option<(PathBuf, NaiveDate)> = None;
+    let mut gz_files: Vec<(PathBuf, NaiveDate, Option<SystemTime>)> = Vec::new();
+    let yesterday = today.pred_opt().unwrap_or(today);
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || privacy::assert_safe_read_path(&path).is_err() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+
+        if name.eq_ignore_ascii_case("latest.log") {
+            let date = file_mtime_local_date(&path).unwrap_or(today);
+            latest_file = Some((path, date));
+        } else if let Some(caps) = GZ_DATE_RE.captures(name)
+            && let Ok(date) = NaiveDate::parse_from_str(&caps[1], "%Y-%m-%d")
+            && (date == today || date == yesterday)
+        {
+            let mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+            gz_files.push((path, date, mtime));
+        }
+    }
+
+    if let Some((path, date)) = latest_file {
+        parse_single_log_file(&path, date, false, launcher, nicknames, timeline);
+    }
+
+    gz_files.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
+    gz_files.truncate(MAX_ACTIVE_GZ_FILES);
+    gz_files.reverse();
+
+    for (path, date, _) in gz_files {
+        if timeline.len() >= MAX_TIMELINE_EVENTS {
+            break;
+        }
+        parse_single_log_file(&path, date, true, launcher, nicknames, timeline);
+    }
+}
+
 fn scan_log_dir(
     log_dir: &Path,
     launcher: &str,
@@ -205,18 +331,29 @@ fn scan_log_dir(
         if timeline.len() >= MAX_TIMELINE_EVENTS {
             break;
         }
-        let Ok(file) = File::open(&path) else {
-            continue;
-        };
-        let source_file = path.to_string_lossy().into_owned();
+        parse_single_log_file(&path, date, is_gz, launcher, nicknames, timeline);
+    }
+}
 
-        if is_gz {
-            let reader = BufReader::new(GzDecoder::new(file).take(MAX_LOG_BYTES));
-            parse_log_reader(reader, date, launcher, &source_file, nicknames, timeline);
-        } else {
-            let reader = BufReader::new(file.take(MAX_LOG_BYTES));
-            parse_log_reader(reader, date, launcher, &source_file, nicknames, timeline);
-        }
+fn parse_single_log_file(
+    path: &Path,
+    date: NaiveDate,
+    is_gz: bool,
+    launcher: &str,
+    nicknames: &mut BTreeSet<String>,
+    timeline: &mut Vec<LogTimelineEvent>,
+) {
+    let Ok(file) = File::open(path) else {
+        return;
+    };
+    let source_file = path.to_string_lossy().into_owned();
+
+    if is_gz {
+        let reader = BufReader::new(GzDecoder::new(file).take(MAX_LOG_BYTES));
+        parse_log_reader(reader, date, launcher, &source_file, nicknames, timeline);
+    } else {
+        let reader = BufReader::new(file.take(MAX_LOG_BYTES));
+        parse_log_reader(reader, date, launcher, &source_file, nicknames, timeline);
     }
 }
 
@@ -466,6 +603,7 @@ mod tests {
             "[10:15:12] [Render thread/INFO]: [System] [CHAT] Connecting to fake.server.pl, 25565\n",
             "[10:15:20] [Render thread/INFO]: Connecting to play.example.pl., 25565\n",
             "[10:15:25] [Render thread/INFO]: Connecting to localhost:25565\n",
+            "[14Dec2026 10:20:30.456] [Server Connector #1/INFO]: Connecting to play.skyrise.gg/1.2.3.4:25565\n",
             "[10:45:00] [Render thread/INFO]: Disconnected from server: prywatny powod\n",
             "[10:45:05] [Render thread/INFO]: Stopping!\n",
         );
@@ -484,16 +622,60 @@ mod tests {
         );
 
         assert_eq!(nicks.into_iter().collect::<Vec<_>>(), vec!["AltAccount99"]);
-        assert_eq!(events.len(), 5);
+        assert_eq!(events.len(), 6);
         assert_eq!(events[0].event_type, LogEventType::SettingUser);
         assert_eq!(events[0].value, "AltAccount99");
         assert_eq!(events[1].event_type, LogEventType::ConnectingTo);
         assert_eq!(events[1].value, "play.example.pl:25565");
         assert_eq!(events[2].event_type, LogEventType::ConnectingTo);
         assert_eq!(events[2].value, "localhost:25565");
-        assert_eq!(events[3].event_type, LogEventType::Disconnected);
-        assert_eq!(events[3].value, "disconnected");
-        assert_eq!(events[4].event_type, LogEventType::ClientStopping);
+        assert_eq!(events[3].event_type, LogEventType::ConnectingTo);
+        assert_eq!(events[3].value, "play.skyrise.gg:25565");
+        assert!(events[3].timestamp_utc.is_some());
+        assert_eq!(events[4].event_type, LogEventType::Disconnected);
+        assert_eq!(events[4].value, "disconnected");
+        assert_eq!(events[5].event_type, LogEventType::ClientStopping);
+    }
+
+    #[test]
+    fn prioritizes_active_modrinth_profile_with_spaces_and_parens_even_past_deadline() {
+        let base = std::env::temp_dir().join(format!("mc_triage_mr_prio_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let active_profile = base
+            .join("ModrinthApp")
+            .join("profiles")
+            .join("Fabric 1.21.4 (2)");
+        let active_logs = active_profile.join("logs");
+        fs::create_dir_all(&active_logs).unwrap();
+        fs::write(
+            active_logs.join("latest.log"),
+            concat!(
+                "[18:01:00] [Render thread/INFO] (Minecraft) Setting user: ActivePlayer\n",
+                "[18:01:12] [Server Connector #1/INFO]: Connecting to play.skyrise.gg, 25565\n",
+            ),
+        )
+        .unwrap();
+
+        let today = Local::now().date_naive();
+        let expired_deadline = Instant::now();
+        let history = collect_with_active_and_roots(
+            &[active_profile],
+            &[("ModrinthApp".to_string(), base.join("ModrinthApp"))],
+            today,
+            expired_deadline,
+        );
+        let _ = fs::remove_dir_all(&base);
+
+        assert!(history.detected_launchers.contains(&"ModrinthApp".to_string()));
+        assert_eq!(history.observed_nicknames, vec!["ActivePlayer"]);
+        assert!(
+            history
+                .timeline
+                .iter()
+                .any(|e| e.event_type == LogEventType::ConnectingTo
+                    && e.value == "play.skyrise.gg:25565")
+        );
     }
 
     #[test]

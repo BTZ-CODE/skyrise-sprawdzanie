@@ -149,7 +149,7 @@ pub async fn collect_report(
         ..NetworkSection::default()
     };
 
-    println!("[1/6] Szukanie procesów Java i migawka TCP (t0)...");
+    println!("[1/7] Szukanie procesów Java, uchwytów, DLL i migawka TCP (t0)...");
     let t_proc = Instant::now();
     let raw_java = match platform::enumerate_java_processes() {
         Ok(list) => {
@@ -174,6 +174,8 @@ pub async fn collect_report(
 
     let java_pids: HashSet<u32> = raw_java.iter().map(|p| p.pid).collect();
 
+    let mut pre_jcmd = platform::collect_pre_jcmd_snapshot(&java_pids, &mut diagnostics);
+
     let t_tcp0 = Instant::now();
     match platform::snapshot_tcp_connections(Some(&java_pids)) {
         Ok(conns) => {
@@ -195,7 +197,7 @@ pub async fn collect_report(
         }
     }
 
-    println!("[2/6] Sprawdzanie DNS, hosts i interfejsów sieciowych...");
+    println!("[2/7] Sprawdzanie DNS, hosts i interfejsów sieciowych...");
     let mut known_target_ips = HashSet::new();
     if let Some(ref domain) = target_domain {
         let t_dns = Instant::now();
@@ -275,11 +277,22 @@ pub async fn collect_report(
         }
     }
 
-    println!("[3/6] Inspekcja instancji JVM, modów, paczek i jcmd...");
+    println!("[3/7] Inspekcja instancji JVM, modów i paczek...");
     let t_jvm = Instant::now();
     let mut jvm_instances = Vec::with_capacity(raw_java.len());
     for proc in raw_java {
-        jvm_instances.push(jvm::inspect_jvm_instance(proc, enable_jcmd).await);
+        let pid = proc.pid;
+        let open_jars = pre_jcmd.open_jars.remove(&pid).unwrap_or_default();
+        let attach_dll_loaded = pre_jcmd
+            .attach_dll_loaded
+            .get(&pid)
+            .copied()
+            .unwrap_or(false);
+        jvm_instances.push(jvm::inspect_jvm_instance_without_jcmd(
+            proc,
+            open_jars,
+            attach_dll_loaded,
+        ));
     }
     diagnostics.push(CollectorDiagnostic {
         module: "jvm.inspect".to_string(),
@@ -288,7 +301,7 @@ pub async fn collect_report(
         detail: None,
     });
 
-    println!("[4/6] Zbieranie dzisiejszej historii logów...");
+    println!("[4/7] Zbieranie dzisiejszej historii logów...");
     let active_game_dirs: Vec<PathBuf> = jvm_instances
         .iter()
         .filter_map(|j| j.game_dir.as_deref().map(PathBuf::from))
@@ -302,15 +315,32 @@ pub async fn collect_report(
         detail: None,
     });
 
-    println!("[5/6] Artefakty systemowe...");
+    println!("[5/7] Artefakty systemowe...");
     let java_meta: HashMap<u32, (Option<String>, Option<chrono::DateTime<Utc>>)> = jvm_instances
         .iter()
         .map(|j| (j.pid, (j.exe_path.clone(), j.start_time_utc)))
         .collect();
-    let os_artifacts =
-        platform::collect_os_artifacts(&java_pids, &java_meta, &active_game_dirs, &mut diagnostics);
+    let (os_artifacts, dns_cache_ip_map) = platform::collect_os_artifacts(
+        &java_pids,
+        &java_meta,
+        &active_game_dirs,
+        pre_jcmd,
+        &mut diagnostics,
+    );
 
-    println!("[6/6] Migawka TCP (t1) i weryfikacja ciągłości połączeń...");
+    println!("[6/7] Inspekcja JVM przez jcmd...");
+    let t_jcmd = Instant::now();
+    for instance in &mut jvm_instances {
+        jvm::run_jcmd_for_instance(instance, enable_jcmd).await;
+    }
+    diagnostics.push(CollectorDiagnostic {
+        module: "jvm.jcmd".to_string(),
+        status: CollectorStatus::Ok,
+        duration_ms: t_jcmd.elapsed().as_millis() as u64,
+        detail: None,
+    });
+
+    println!("[7/7] Migawka TCP (t1) i weryfikacja ciągłości połączeń...");
     let t_tcp1 = Instant::now();
     match platform::snapshot_tcp_connections(Some(&java_pids)) {
         Ok(conns) => {
@@ -335,8 +365,7 @@ pub async fn collect_report(
     net.retained_connections =
         network::find_retained_connections(&net.snapshot_t0, &net.snapshot_t1);
     if !net.retained_connections.is_empty() {
-        let dns_cache_map = platform::read_local_dns_cache_ip_map();
-        network::attach_resolved_domains(&mut net.retained_connections, &dns_cache_map);
+        network::attach_resolved_domains(&mut net.retained_connections, &dns_cache_ip_map);
     }
     let primary_pid =
         network::pick_primary_candidate_pid(&net.retained_connections, &known_target_ips);

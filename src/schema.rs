@@ -211,6 +211,10 @@ pub struct JvmInstance {
     pub bootclasspath_flags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disable_attach_flag: Option<bool>,
+    #[serde(default)]
+    pub attach_dll_loaded: bool,
+    #[serde(default)]
+    pub open_jars: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mods_dir_mtime_utc: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -235,6 +239,10 @@ pub struct ModJarInfo {
     pub path: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
+    #[serde(default)]
+    pub is_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_subdir: Option<String>,
     pub size_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtime_utc: Option<DateTime<Utc>>,
@@ -258,7 +266,31 @@ pub struct ModJarInfo {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub embedded_native_hashes: Vec<EmbeddedNative>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jar_info: Option<JarInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parse_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JarInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mod_meta_raw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_raw: Option<String>,
+    #[serde(default)]
+    pub mixin_configs: Vec<String>,
+    #[serde(default)]
+    pub mixin_targets: Vec<String>,
+    #[serde(default)]
+    pub top_packages: Vec<String>,
+    #[serde(default)]
+    pub class_count: u32,
+    #[serde(default)]
+    pub obfuscated_ratio: f32,
+    #[serde(default)]
+    pub nested_jars: Vec<String>,
+    #[serde(default)]
+    pub class_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -315,6 +347,10 @@ pub struct PackageHistogramEntry {
     pub class_count: u32,
     pub total_instances: u64,
     pub total_bytes: u64,
+    #[serde(default)]
+    pub sample_classes: Vec<String>,
+    #[serde(default)]
+    pub has_control_chars: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -367,8 +403,20 @@ pub struct WindowsArtifacts {
     pub usn_recent_events: Vec<UsnRecentEvent>,
     pub bam_entries: Vec<BamEntry>,
     pub prefetch_entries: Vec<PrefetchEntry>,
+    #[serde(default)]
+    pub prefetch_files: Vec<PrefetchFileInfo>,
     pub recycle_bin_entries: Vec<RecycleBinEntry>,
     pub removable_drives: Vec<DriveInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jre_usage: Option<JreUsageInfo>,
+    #[serde(default)]
+    pub dns_cache: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_history: Option<ShellHistoryInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_strings: Option<ServiceStringsInfo>,
+    #[serde(default)]
+    pub usb_events: Vec<WindowsEventEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -397,6 +445,8 @@ pub struct WindowsEventEntry {
     pub provider: String,
     pub event_id: u32,
     pub timestamp_utc: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -453,6 +503,10 @@ pub struct BamEntry {
     pub last_execution_utc: DateTime<Utc>,
     pub user_sid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_current_user: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dos_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_exists: Option<bool>,
@@ -472,6 +526,62 @@ pub struct PrefetchEntry {
     pub size_bytes: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub referenced_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrefetchFileInfo {
+    pub dos_path: String,
+    pub exists: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_utc: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha512: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jar_info: Option<JarInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JreUsageInfo {
+    pub exists: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_utc: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub files: Vec<JreUsageFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JreUsageFile {
+    pub file_name: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_utc: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ShellHistoryInfo {
+    pub exists: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_utc: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServiceStringsInfo {
+    #[serde(default)]
+    pub dps_entries: Vec<String>,
+    #[serde(default)]
+    pub pcasvc_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

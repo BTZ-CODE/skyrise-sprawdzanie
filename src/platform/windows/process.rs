@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::PathBuf;
@@ -37,28 +38,39 @@ pub fn enumerate_java_processes() -> Result<Vec<RawJavaProcess>, String> {
         return Ok(Vec::new());
     }
 
-    let mut out = Vec::new();
+    let mut all_names: HashMap<u32, String> = HashMap::new();
+    let mut java_entries: Vec<(u32, Option<u32>, String)> = Vec::new();
+
     loop {
+        let pid = entry.th32ProcessID;
         let name = utf16_null_terminated(&entry.szExeFile);
+        all_names.insert(pid, name.clone());
+
         if name.eq_ignore_ascii_case("javaw.exe") || name.eq_ignore_ascii_case("java.exe") {
-            let pid = entry.th32ProcessID;
             let parent_pid = (entry.th32ParentProcessID != 0).then_some(entry.th32ParentProcessID);
-            let parent_exe_path = parent_pid.and_then(query_exe_path_for_pid);
-            let (exe_path, start_time_utc, raw_cmdline) = query_process_details(pid);
-            out.push(RawJavaProcess {
-                pid,
-                parent_pid,
-                parent_exe_path,
-                process_name: name,
-                exe_path,
-                start_time_utc,
-                raw_cmdline,
-            });
+            java_entries.push((pid, parent_pid, name));
         }
 
         if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
             break;
         }
+    }
+
+    let mut out = Vec::with_capacity(java_entries.len());
+    for (pid, parent_pid, process_name) in java_entries {
+        let parent_exe_path = parent_pid.and_then(|ppid| {
+            query_exe_path_for_pid(ppid).or_else(|| all_names.get(&ppid).map(PathBuf::from))
+        });
+        let (exe_path, start_time_utc, raw_cmdline) = query_process_details(pid);
+        out.push(RawJavaProcess {
+            pid,
+            parent_pid,
+            parent_exe_path,
+            process_name,
+            exe_path,
+            start_time_utc,
+            raw_cmdline,
+        });
     }
 
     Ok(out)
@@ -97,9 +109,9 @@ pub(crate) fn query_exe_path_from_handle(handle: HANDLE) -> Option<PathBuf> {
             )
         } {
             Ok(()) => {
-                return Some(PathBuf::from(String::from_utf16_lossy(
-                    &buf[..len as usize],
-                )));
+                let raw = String::from_utf16_lossy(&buf[..len as usize]);
+                let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+                return Some(PathBuf::from(clean));
             }
             Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {
                 cap *= 2;
@@ -161,8 +173,6 @@ fn extract_unicode_string_checked(buf: &[u8]) -> Option<String> {
         return None;
     }
 
-    // SAFETY: `buf` ma rozmiar >= size_of::<UNICODE_STRING>(), a przed dereferencją
-    // `us.Buffer` weryfikujemy, że wskaźnik i długość mieszczą się w granicach `buf`.
     let us = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const UNICODE_STRING) };
     if us.Length == 0 || us.Buffer.is_null() || us.Length % 2 != 0 {
         return Some(String::new());

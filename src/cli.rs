@@ -17,7 +17,7 @@ pub struct Cli {
     )]
     pub pin: Option<String>,
 
-    #[arg(long, help = "Zapisz raport lokalnie bez wysyłania do API")]
+    #[arg(long, help = "Zapisz raport lokalnie")]
     pub dry_run: bool,
 
     #[arg(long, value_name = "DOMAIN", help = "Domena serwera (dla --dry-run)")]
@@ -31,7 +31,7 @@ pub struct Cli {
         long,
         value_name = "PATH",
         default_value = "triage_report.json",
-        help = "Plik wyjściowy dla --dry-run / --save-copy"
+        help = "Output --dry-run / --save-copy"
     )]
     pub output: PathBuf,
 
@@ -81,14 +81,14 @@ mod tests {
             "mc-triage-client",
             "--dry-run",
             "--target",
-            "play.example.pl",
+            "skyrise.gg",
             "--output",
             "out.json",
         ])
         .unwrap();
         assert!(cli.dry_run);
         assert!(!cli.is_interactive());
-        assert_eq!(cli.target.as_deref(), Some("play.example.pl"));
+        assert_eq!(cli.target.as_deref(), Some("skyrise.gg"));
         assert_eq!(cli.output, PathBuf::from("out.json"));
     }
 

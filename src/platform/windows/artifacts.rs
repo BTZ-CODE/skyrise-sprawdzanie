@@ -1,35 +1,68 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
-use std::fs;
+use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NO_MORE_ITEMS};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NO_MORE_ITEMS, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
+use windows::Win32::Security::{
+    GetTokenInformation, LookupAccountSidW, PSID, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
 use windows::Win32::Storage::FileSystem::{
     GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW, QueryDosDeviceW,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{PCWSTR, PWSTR};
 
+use crate::collector::jars;
 use crate::platform::windows::modules::{CatalogContext, verify_file_signature};
-use crate::platform::windows::{OwnedHkey, filetime_u64_to_utc, to_wide};
+use crate::platform::windows::{OwnedHandle, OwnedHkey, filetime_u64_to_utc, to_wide};
 use crate::privacy;
 use crate::schema::{
-    BamEntry, CollectorStatus, DriveInfo, PrefetchEntry, RecycleBinEntry, SignatureStatus,
+    BamEntry, CollectorStatus, DriveInfo, PrefetchEntry, PrefetchFileInfo, RecycleBinEntry,
+    SignatureStatus,
 };
 
 const MAX_RECENT_ENTRIES: usize = 50;
-const MAX_PREFETCH_CONTENT_PARSED: usize = 20;
-const MAX_EXTRA_TARGETED_PREFETCH: usize = 20;
-const MAX_PREFETCH_REFS_PER_FILE: usize = 60;
+const MAX_PREFETCH_ENTRIES: usize = 150;
+const MAX_PREFETCH_REFS_PER_FILE: usize = 120;
+const MAX_PREFETCH_FILES: usize = 200;
 const MAX_PREFETCH_RAW_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PREFETCH_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PREFETCH_PROBE_HASH_BYTES: u64 = 100 * 1024 * 1024;
 const COMPRESSION_FORMAT_XPRESS_HUFF: u16 = 0x0004;
 
 const PREFETCH_WATCHED_EXTS: &[&str] = &[".jar", ".dll", ".exe", ".bat", ".ps1", ".vbs", ".scr"];
+
+const HIGH_PRIORITY_PF_KEYWORDS: &[&str] = &[
+    "JAVA",
+    "INJECT",
+    "LOAD",
+    "CMD",
+    "POWERSHELL",
+    "PWSH",
+    "RUNDLL",
+    "MEDAL",
+    "ANYDESK",
+    "CLICKER",
+    "MACRO",
+    "TASKMGR",
+];
+
+const SHELL_OR_JAVA_PF_KEYWORDS: &[&str] = &["JAVA", "JAVAW", "CMD", "POWERSHELL", "PWSH"];
+
+const RISKY_PATH_SEGMENTS: &[&str] = &[
+    r"\downloads\",
+    r"\desktop\",
+    r"\temp\",
+    r"\tmp\",
+    r"\documents\",
+];
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -119,11 +152,21 @@ pub fn collect_bam_entries(
     entries.sort_by(|a, b| b.last_execution_utc.cmp(&a.last_execution_utc));
     entries.truncate(MAX_RECENT_ENTRIES);
 
+    let current_sid = current_user_sid();
+    let mut sid_name_cache: HashMap<String, Option<String>> = HashMap::new();
     let device_map = build_dos_device_map();
     let mut cat_ctx: Option<CatalogContext> = None;
     let mut sig_cache: HashMap<String, (SignatureStatus, Option<String>)> = HashMap::new();
 
     for entry in &mut entries {
+        entry.user_name = sid_name_cache
+            .entry(entry.user_sid.clone())
+            .or_insert_with(|| lookup_account_sid(&entry.user_sid))
+            .clone();
+        entry.is_current_user = current_sid
+            .as_deref()
+            .map(|cur| entry.user_sid.eq_ignore_ascii_case(cur));
+
         entry.dos_path = resolve_nt_device_path(&entry.exe_path, &device_map);
 
         let after_boot = boot_time_utc.is_none_or(|b| entry.last_execution_utc >= b);
@@ -158,6 +201,103 @@ pub fn collect_bam_entries(
     Ok(entries)
 }
 
+pub fn current_user_sid() -> Option<String> {
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.ok()?;
+    let _guard = OwnedHandle(token);
+
+    let mut needed = 0u32;
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+    if needed == 0 {
+        return None;
+    }
+
+    let mut buf = vec![0u8; needed as usize];
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            needed,
+            &mut needed,
+        )
+        .ok()?;
+    }
+
+    let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    let mut raw_str = PWSTR::null();
+    unsafe { ConvertSidToStringSidW(user.User.Sid, &mut raw_str) }.ok()?;
+    if raw_str.is_null() {
+        return None;
+    }
+    let sid = unsafe { raw_str.to_string().ok() };
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(raw_str.0 as *mut c_void)));
+    }
+    sid
+}
+
+pub fn lookup_account_sid(sid_str: &str) -> Option<String> {
+    let wsid = to_wide(sid_str);
+    let mut psid = PSID::default();
+    unsafe { ConvertStringSidToSidW(PCWSTR(wsid.as_ptr()), &mut psid) }.ok()?;
+    if psid.0.is_null() {
+        return None;
+    }
+
+    let mut name_len = 0u32;
+    let mut domain_len = 0u32;
+    let mut sid_use = SID_NAME_USE::default();
+    let _ = unsafe {
+        LookupAccountSidW(
+            None,
+            psid,
+            None,
+            &mut name_len,
+            None,
+            &mut domain_len,
+            &mut sid_use,
+        )
+    };
+
+    let result = if name_len > 0 {
+        let mut name_buf = vec![0u16; name_len as usize];
+        let mut domain_buf = vec![0u16; domain_len.max(1) as usize];
+        let ok = unsafe {
+            LookupAccountSidW(
+                None,
+                psid,
+                Some(PWSTR(name_buf.as_mut_ptr())),
+                &mut name_len,
+                Some(PWSTR(domain_buf.as_mut_ptr())),
+                &mut domain_len,
+                &mut sid_use,
+            )
+            .is_ok()
+        };
+        if ok {
+            let name = utf16_z(&name_buf);
+            let domain = utf16_z(&domain_buf);
+            if name.is_empty() {
+                None
+            } else if domain.is_empty() {
+                Some(name)
+            } else {
+                Some(format!(r"{domain}\{name}"))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(psid.0)));
+    }
+    result
+}
+
 fn build_dos_device_map() -> Vec<(String, String)> {
     let mut buf = vec![0u16; 256];
     let len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
@@ -187,6 +327,40 @@ fn build_dos_device_map() -> Vec<(String, String)> {
     map
 }
 
+fn build_volume_serial_map() -> HashMap<u32, String> {
+    let mut buf = vec![0u16; 256];
+    let len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
+    if len == 0 {
+        return HashMap::new();
+    }
+
+    let mut map = HashMap::new();
+    for chunk in buf[..len.min(buf.len())].split(|&c| c == 0) {
+        if chunk.len() < 2 {
+            continue;
+        }
+        let root_str = String::from_utf16_lossy(chunk);
+        let drive_str = String::from_utf16_lossy(&chunk[..2]);
+        let wroot = to_wide(&root_str);
+        let mut serial = 0u32;
+        let ok = unsafe {
+            GetVolumeInformationW(
+                PCWSTR(wroot.as_ptr()),
+                None,
+                Some(&mut serial),
+                None,
+                None,
+                None,
+            )
+            .is_ok()
+        };
+        if ok && serial != 0 {
+            map.insert(serial, drive_str);
+        }
+    }
+    map
+}
+
 pub fn resolve_nt_device_path(nt_path: &str, device_map: &[(String, String)]) -> Option<String> {
     let lower = nt_path.to_ascii_lowercase();
     for (nt_prefix, drive) in device_map {
@@ -198,6 +372,33 @@ pub fn resolve_nt_device_path(nt_path: &str, device_map: &[(String, String)]) ->
         }
     }
     None
+}
+
+pub fn resolve_prefetch_path(
+    raw: &str,
+    device_map: &[(String, String)],
+    serial_map: &HashMap<u32, String>,
+) -> Option<String> {
+    let upper = raw.to_ascii_uppercase();
+    if upper.starts_with(r"\VOLUME{")
+        && let Some(close) = raw.find('}')
+    {
+        let inner = &raw[8..close];
+        let rest = &raw[close + 1..];
+        if let Some((_, serial_hex)) = inner.rsplit_once('-')
+            && let Ok(serial) = u32::from_str_radix(serial_hex, 16)
+            && let Some(drive) = serial_map.get(&serial)
+        {
+            return Some(format!("{drive}{rest}"));
+        }
+        if rest.starts_with('\\') {
+            let fallback_c = format!("C:{rest}");
+            if Path::new(&fallback_c).exists() {
+                return Some(fallback_c);
+            }
+        }
+    }
+    resolve_nt_device_path(raw, device_map)
 }
 
 pub fn is_non_system_bam_path(dos_path: Option<&str>, raw_nt_path: &str) -> bool {
@@ -297,6 +498,8 @@ fn collect_bam_values_for_sid(hkey: HKEY, sid: &str, out: &mut Vec<BamEntry>) {
                 exe_path,
                 last_execution_utc: ts,
                 user_sid: sid.to_string(),
+                user_name: None,
+                is_current_user: None,
                 dos_path: None,
                 file_exists: None,
                 signature_status: None,
@@ -317,7 +520,7 @@ pub fn parse_bam_binary_timestamp(data: &[u8]) -> Option<DateTime<Utc>> {
 pub fn collect_prefetch_entries(
     bam_entries: &[BamEntry],
     boot_time_utc: Option<DateTime<Utc>>,
-) -> Result<Vec<PrefetchEntry>, (CollectorStatus, String)> {
+) -> Result<(Vec<PrefetchEntry>, Vec<PrefetchFileInfo>), (CollectorStatus, String)> {
     let dir = Path::new(r"C:\Windows\Prefetch");
     let entries = fs::read_dir(dir).map_err(|e| {
         let status = if e.kind() == ErrorKind::PermissionDenied {
@@ -352,75 +555,187 @@ pub fn collect_prefetch_entries(
     all_pf.sort_by(|a, b| b.mtime_utc.cmp(&a.mtime_utc));
 
     let bam_prefixes = collect_targeted_bam_prefixes(bam_entries, boot_time_utc);
-    let split_idx = all_pf.len().min(MAX_RECENT_ENTRIES);
-    let remaining = all_pf.split_off(split_idx);
-    let mut out = all_pf;
+    let cutoff_48h = Utc::now() - Duration::hours(48);
 
-    let cutoff = Utc::now() - Duration::hours(2);
-    let mut parsed_count = 0usize;
-    let mut parsed_names: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::new();
 
-    for entry in &mut out {
+    for mut entry in all_pf {
+        if out.len() >= MAX_PREFETCH_ENTRIES {
+            break;
+        }
         let upper_name = entry.file_name.to_ascii_uppercase();
-        seen_names.insert(upper_name.clone());
+        if !seen_names.insert(upper_name.clone()) {
+            continue;
+        }
 
-        if parsed_count < MAX_PREFETCH_CONTENT_PARSED
-            && entry.mtime_utc.is_some_and(|t| t >= cutoff)
+        let recent_or_boot = entry.mtime_utc.is_some_and(|t| {
+            t >= cutoff_48h || boot_time_utc.is_some_and(|b| t >= b)
+        });
+        let high_priority = is_high_priority_prefetch_name(&upper_name);
+        let bam_targeted = bam_prefixes.iter().any(|pref| upper_name.starts_with(pref));
+
+        let should_keep = out.len() < MAX_RECENT_ENTRIES || recent_or_boot || high_priority || bam_targeted;
+        if !should_keep {
+            continue;
+        }
+
+        if (recent_or_boot || high_priority || bam_targeted)
             && entry.size_bytes <= MAX_PREFETCH_RAW_BYTES as u64
         {
             let full_path = dir.join(&entry.file_name);
             if let Ok(raw) = fs::read(&full_path) {
                 entry.referenced_files = parse_prefetch_bytes(&raw);
-                parsed_names.insert(upper_name);
-                parsed_count += 1;
             }
         }
-    }
 
-    let mut targeted_parsed = 0usize;
-    for entry in &mut out {
-        if targeted_parsed >= MAX_EXTRA_TARGETED_PREFETCH {
-            break;
-        }
-        let upper_name = entry.file_name.to_ascii_uppercase();
-        if parsed_names.contains(&upper_name) || entry.size_bytes > MAX_PREFETCH_RAW_BYTES as u64 {
-            continue;
-        }
-        if is_targeted_prefetch(&upper_name, entry.mtime_utc, &bam_prefixes, boot_time_utc) {
-            let full_path = dir.join(&entry.file_name);
-            if let Ok(raw) = fs::read(&full_path) {
-                entry.referenced_files = parse_prefetch_bytes(&raw);
-                parsed_names.insert(upper_name);
-                targeted_parsed += 1;
-            }
-        }
-    }
-
-    let mut extra_added = 0usize;
-    for mut entry in remaining {
-        if extra_added >= MAX_EXTRA_TARGETED_PREFETCH {
-            break;
-        }
-        let upper_name = entry.file_name.to_ascii_uppercase();
-        if seen_names.contains(&upper_name) {
-            continue;
-        }
-        if !is_targeted_prefetch(&upper_name, entry.mtime_utc, &bam_prefixes, boot_time_utc) {
-            continue;
-        }
-        if entry.size_bytes <= MAX_PREFETCH_RAW_BYTES as u64 {
-            let full_path = dir.join(&entry.file_name);
-            if let Ok(raw) = fs::read(&full_path) {
-                entry.referenced_files = parse_prefetch_bytes(&raw);
-            }
-        }
-        seen_names.insert(upper_name);
         out.push(entry);
-        extra_added += 1;
     }
 
-    Ok(out)
+    let device_map = build_dos_device_map();
+    let serial_map = build_volume_serial_map();
+    let prefetch_files = probe_prefetch_referenced_files(&out, &device_map, &serial_map);
+
+    Ok((out, prefetch_files))
+}
+
+pub fn is_high_priority_prefetch_name(upper_name: &str) -> bool {
+    HIGH_PRIORITY_PF_KEYWORDS
+        .iter()
+        .any(|kw| upper_name.contains(kw))
+}
+
+fn is_shell_or_java_prefetch(upper_name: &str) -> bool {
+    SHELL_OR_JAVA_PF_KEYWORDS
+        .iter()
+        .any(|kw| upper_name.contains(kw))
+}
+
+pub fn should_probe_prefetch_file(dos_path: &str, from_shell_or_java_pf: bool) -> bool {
+    let lower = dos_path.to_ascii_lowercase();
+    if lower.contains(r":\windows\") || privacy::is_forbidden_path(Path::new(dos_path)) {
+        return false;
+    }
+    if lower.ends_with(".jar") {
+        return true;
+    }
+    if !(lower.ends_with(".exe") || lower.ends_with(".dll")) {
+        return false;
+    }
+    if from_shell_or_java_pf {
+        return true;
+    }
+    let non_c_drive = lower.len() >= 2
+        && lower.as_bytes()[1] == b':'
+        && lower.as_bytes()[0].is_ascii_alphabetic()
+        && lower.as_bytes()[0] != b'c';
+    if non_c_drive {
+        return true;
+    }
+    RISKY_PATH_SEGMENTS.iter().any(|seg| lower.contains(seg))
+}
+
+fn probe_prefetch_referenced_files(
+    prefetch_entries: &[PrefetchEntry],
+    device_map: &[(String, String)],
+    serial_map: &HashMap<u32, String>,
+) -> Vec<PrefetchFileInfo> {
+    let mut candidates: BTreeMap<String, (u8, String)> = BTreeMap::new();
+
+    for pf in prefetch_entries {
+        let upper_pf = pf.file_name.to_ascii_uppercase();
+        let from_shell_or_java = is_shell_or_java_prefetch(&upper_pf);
+
+        for raw_ref in &pf.referenced_files {
+            let Some(dos_path) = resolve_prefetch_path(raw_ref, device_map, serial_map) else {
+                continue;
+            };
+            if !should_probe_prefetch_file(&dos_path, from_shell_or_java) {
+                continue;
+            }
+            let key = dos_path.to_ascii_lowercase();
+            let priority = if key.ends_with(".jar") {
+                0u8
+            } else if from_shell_or_java {
+                1u8
+            } else {
+                2u8
+            };
+            candidates
+                .entry(key)
+                .and_modify(|(p, _)| {
+                    if priority < *p {
+                        *p = priority;
+                    }
+                })
+                .or_insert((priority, dos_path));
+        }
+    }
+
+    let mut ranked: Vec<(u8, String)> = candidates.into_values().collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.truncate(MAX_PREFETCH_FILES);
+
+    let mut out = Vec::with_capacity(ranked.len());
+    for (_, dos_path) in ranked {
+        out.push(probe_single_prefetch_file(dos_path));
+    }
+    out
+}
+
+fn probe_single_prefetch_file(dos_path: String) -> PrefetchFileInfo {
+    let path = Path::new(&dos_path);
+    let Ok(meta) = fs::metadata(path) else {
+        return PrefetchFileInfo {
+            dos_path,
+            exists: false,
+            size_bytes: None,
+            mtime_utc: None,
+            sha256: None,
+            sha512: None,
+            jar_info: None,
+        };
+    };
+
+    if !meta.is_file() {
+        return PrefetchFileInfo {
+            dos_path,
+            exists: false,
+            size_bytes: None,
+            mtime_utc: None,
+            sha256: None,
+            sha512: None,
+            jar_info: None,
+        };
+    }
+
+    let size_bytes = meta.len();
+    let mtime_utc: Option<DateTime<Utc>> = meta.modified().ok().map(Into::into);
+    let mut sha256 = None;
+    let mut sha512 = None;
+    let mut jar_info = None;
+
+    if size_bytes <= MAX_PREFETCH_PROBE_HASH_BYTES
+        && let Ok(mut file) = File::open(path)
+    {
+        if let Ok((h256, h512)) = jars::hash_file_single_pass(&mut file) {
+            sha256 = Some(h256);
+            sha512 = Some(h512);
+        }
+        if dos_path.to_ascii_lowercase().ends_with(".jar") {
+            jar_info = jars::inspect_jar_info_from_file(&mut file, size_bytes);
+        }
+    }
+
+    PrefetchFileInfo {
+        dos_path,
+        exists: true,
+        size_bytes: Some(size_bytes),
+        mtime_utc,
+        sha256,
+        sha512,
+        jar_info,
+    }
 }
 
 pub fn collect_targeted_bam_prefixes(
@@ -444,21 +759,6 @@ pub fn collect_targeted_bam_prefixes(
         }
     }
     prefixes
-}
-
-fn is_targeted_prefetch(
-    upper_name: &str,
-    mtime_utc: Option<DateTime<Utc>>,
-    bam_prefixes: &HashSet<String>,
-    boot_time_utc: Option<DateTime<Utc>>,
-) -> bool {
-    let is_java_since_boot = (upper_name.starts_with("JAVAW.EXE-")
-        || upper_name.starts_with("JAVA.EXE-"))
-        && boot_time_utc.is_none_or(|b| mtime_utc.is_some_and(|t| t >= b));
-    if is_java_since_boot {
-        return true;
-    }
-    bam_prefixes.iter().any(|pref| upper_name.starts_with(pref))
 }
 
 pub fn parse_prefetch_bytes(raw: &[u8]) -> Vec<String> {
@@ -750,6 +1050,50 @@ mod tests {
         let dt = parse_bam_binary_timestamp(&raw).unwrap();
         assert_eq!(dt.timestamp(), 1_765_627_200);
         assert!(parse_bam_binary_timestamp(&[1, 2, 3]).is_none());
+    }
+
+    #[test]
+    fn resolves_current_user_sid_and_name() {
+        let sid = current_user_sid().unwrap();
+        assert!(sid.starts_with("S-1-5-"));
+        let name = lookup_account_sid(&sid);
+        assert!(name.is_some());
+    }
+
+    #[test]
+    fn resolves_prefetch_volume_serial_paths_and_filters_probes() {
+        let mut serial_map = HashMap::new();
+        serial_map.insert(0xA4B2_C1D0, "D:".to_string());
+        let device_map = vec![(r"\device\harddiskvolume1".to_string(), "C:".to_string())];
+
+        assert_eq!(
+            resolve_prefetch_path(
+                r"\VOLUME{01da123456789abc-a4b2c1d0}\GAMES\TOOL.EXE",
+                &device_map,
+                &serial_map
+            )
+            .as_deref(),
+            Some(r"D:\GAMES\TOOL.EXE")
+        );
+
+        assert!(should_probe_prefetch_file(r"C:\Users\P\mods\mod.jar", false));
+        assert!(should_probe_prefetch_file(
+            r"C:\Users\P\Downloads\helper.exe",
+            false
+        ));
+        assert!(should_probe_prefetch_file(r"D:\Tools\loader.dll", false));
+        assert!(should_probe_prefetch_file(
+            r"C:\Users\P\AppData\Local\Custom\app.dll",
+            true
+        ));
+        assert!(!should_probe_prefetch_file(
+            r"C:\Users\P\AppData\Local\Discord\app-1.0\ffmpeg.dll",
+            false
+        ));
+        assert!(!should_probe_prefetch_file(
+            r"C:\Windows\System32\kernel32.dll",
+            true
+        ));
     }
 
     #[test]

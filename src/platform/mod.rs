@@ -8,9 +8,21 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 
 use crate::collector::jvm::RawJavaProcess;
+#[cfg(windows)]
+use crate::schema::{ForeignProcessHandle, LoadedDllInfo};
 use crate::schema::{
     CollectorDiagnostic, NetworkInterfaceEntry, OsArtifacts, PrivilegeLevel, TcpConnectionEntry,
 };
+
+#[derive(Debug, Default)]
+pub struct PreJcmdSnapshot {
+    pub open_jars: HashMap<u32, Vec<String>>,
+    pub attach_dll_loaded: HashMap<u32, bool>,
+    #[cfg(windows)]
+    pub foreign_vm_handles: Vec<ForeignProcessHandle>,
+    #[cfg(windows)]
+    pub loaded_dlls: Vec<LoadedDllInfo>,
+}
 
 pub fn privilege_level() -> PrivilegeLevel {
     #[cfg(windows)]
@@ -72,6 +84,86 @@ pub fn enumerate_java_processes() -> Result<Vec<RawJavaProcess>, String> {
     }
 }
 
+pub fn collect_pre_jcmd_snapshot(
+    java_pids: &HashSet<u32>,
+    diagnostics: &mut Vec<CollectorDiagnostic>,
+) -> PreJcmdSnapshot {
+    #[cfg(windows)]
+    {
+        use std::time::Instant;
+
+        use crate::schema::CollectorStatus;
+
+        let mut snap = PreJcmdSnapshot::default();
+
+        let t_handles = Instant::now();
+        match windows::handles::collect_handles_snapshot(java_pids) {
+            Ok(hs) => {
+                let foreign_count = hs.foreign_vm_handles.len();
+                let open_count: usize = hs.open_jars.values().map(Vec::len).sum();
+                snap.foreign_vm_handles = hs.foreign_vm_handles;
+                snap.open_jars = hs.open_jars;
+                diagnostics.push(CollectorDiagnostic {
+                    module: "windows.handles".to_string(),
+                    status: CollectorStatus::Ok,
+                    duration_ms: t_handles.elapsed().as_millis() as u64,
+                    detail: Some(format!("uchwyty: {foreign_count}, pliki: {open_count}")),
+                });
+            }
+            Err(err) => diagnostics.push(CollectorDiagnostic {
+                module: "windows.handles".to_string(),
+                status: CollectorStatus::Error,
+                duration_ms: t_handles.elapsed().as_millis() as u64,
+                detail: Some(err),
+            }),
+        }
+
+        let t_mods = Instant::now();
+        match windows::modules::collect_loaded_dlls(java_pids) {
+            Ok(dlls) => {
+                for dll in &dlls {
+                    if dll.module_name.eq_ignore_ascii_case("attach.dll") {
+                        for &pid in &dll.pids {
+                            snap.attach_dll_loaded.insert(pid, true);
+                        }
+                    }
+                }
+                let count = dlls.len();
+                snap.loaded_dlls = dlls;
+                diagnostics.push(CollectorDiagnostic {
+                    module: "windows.modules".to_string(),
+                    status: CollectorStatus::Ok,
+                    duration_ms: t_mods.elapsed().as_millis() as u64,
+                    detail: Some(format!("moduły: {count}")),
+                });
+            }
+            Err(err) => diagnostics.push(CollectorDiagnostic {
+                module: "windows.modules".to_string(),
+                status: CollectorStatus::Error,
+                duration_ms: t_mods.elapsed().as_millis() as u64,
+                detail: Some(err),
+            }),
+        }
+
+        snap
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = diagnostics;
+        PreJcmdSnapshot {
+            open_jars: linux::process::collect_open_jars_for_pids(java_pids),
+            attach_dll_loaded: HashMap::new(),
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (java_pids, diagnostics);
+        PreJcmdSnapshot::default()
+    }
+}
+
 pub fn snapshot_tcp_connections(
     filter_pids: Option<&HashSet<u32>>,
 ) -> Result<Vec<TcpConnectionEntry>, String> {
@@ -120,8 +212,9 @@ pub fn collect_os_artifacts(
     java_pids: &HashSet<u32>,
     java_meta: &HashMap<u32, (Option<String>, Option<DateTime<Utc>>)>,
     game_dirs: &[PathBuf],
+    pre_jcmd: PreJcmdSnapshot,
     diagnostics: &mut Vec<CollectorDiagnostic>,
-) -> OsArtifacts {
+) -> (OsArtifacts, HashMap<String, Vec<String>>) {
     #[cfg(windows)]
     {
         let _ = java_meta;
@@ -129,81 +222,11 @@ pub fn collect_os_artifacts(
 
         use crate::schema::{CollectorStatus, WindowsArtifacts};
 
-        let mut win = WindowsArtifacts::default();
-
-        let t = Instant::now();
-        win.usn_journals = windows::tampering::query_usn_journals(game_dirs);
-        diagnostics.push(CollectorDiagnostic {
-            module: "windows.usn".to_string(),
-            status: CollectorStatus::Ok,
-            duration_ms: t.elapsed().as_millis() as u64,
-            detail: Some(format!("woluminy: {}", win.usn_journals.len())),
-        });
-
-        let (events, mut evt_diags) = windows::tampering::query_tampering_events();
-        win.event_log_entries = events;
-        diagnostics.append(&mut evt_diags);
-
-        let t = Instant::now();
-        match windows::tampering::query_watched_services() {
-            Ok(svcs) => {
-                win.services = svcs;
-                diagnostics.push(CollectorDiagnostic {
-                    module: "windows.services".to_string(),
-                    status: CollectorStatus::Ok,
-                    duration_ms: t.elapsed().as_millis() as u64,
-                    detail: None,
-                });
-            }
-            Err(err) => diagnostics.push(CollectorDiagnostic {
-                module: "windows.services".to_string(),
-                status: CollectorStatus::Error,
-                duration_ms: t.elapsed().as_millis() as u64,
-                detail: Some(err),
-            }),
-        }
-
-        win.enable_prefetcher = windows::tampering::read_enable_prefetcher();
-
-        let t = Instant::now();
-        match windows::handles::find_foreign_vm_handles(java_pids) {
-            Ok(handles) => {
-                let count = handles.len();
-                win.foreign_vm_handles = handles;
-                diagnostics.push(CollectorDiagnostic {
-                    module: "windows.handles".to_string(),
-                    status: CollectorStatus::Ok,
-                    duration_ms: t.elapsed().as_millis() as u64,
-                    detail: Some(format!("uchwyty: {count}")),
-                });
-            }
-            Err(err) => diagnostics.push(CollectorDiagnostic {
-                module: "windows.handles".to_string(),
-                status: CollectorStatus::Error,
-                duration_ms: t.elapsed().as_millis() as u64,
-                detail: Some(err),
-            }),
-        }
-
-        let t = Instant::now();
-        match windows::modules::collect_loaded_dlls(java_pids) {
-            Ok(dlls) => {
-                let count = dlls.len();
-                win.loaded_dlls = dlls;
-                diagnostics.push(CollectorDiagnostic {
-                    module: "windows.modules".to_string(),
-                    status: CollectorStatus::Ok,
-                    duration_ms: t.elapsed().as_millis() as u64,
-                    detail: Some(format!("moduły: {count}")),
-                });
-            }
-            Err(err) => diagnostics.push(CollectorDiagnostic {
-                module: "windows.modules".to_string(),
-                status: CollectorStatus::Error,
-                duration_ms: t.elapsed().as_millis() as u64,
-                detail: Some(err),
-            }),
-        }
+        let mut win = WindowsArtifacts {
+            foreign_vm_handles: pre_jcmd.foreign_vm_handles,
+            loaded_dlls: pre_jcmd.loaded_dlls,
+            ..WindowsArtifacts::default()
+        };
 
         let t = Instant::now();
         match windows::memory::inspect_java_memory(java_pids) {
@@ -230,6 +253,15 @@ pub fn collect_os_artifacts(
         }
 
         let t = Instant::now();
+        win.usn_journals = windows::tampering::query_usn_journals(game_dirs);
+        diagnostics.push(CollectorDiagnostic {
+            module: "windows.usn".to_string(),
+            status: CollectorStatus::Ok,
+            duration_ms: t.elapsed().as_millis() as u64,
+            detail: Some(format!("woluminy: {}", win.usn_journals.len())),
+        });
+
+        let t = Instant::now();
         let (usn_events, usn_status, usn_err) =
             windows::usn_recent::collect_recent_usn_events(game_dirs);
         let usn_count = usn_events.len();
@@ -240,6 +272,35 @@ pub fn collect_os_artifacts(
             duration_ms: t.elapsed().as_millis() as u64,
             detail: usn_err.or_else(|| Some(format!("zdarzenia: {usn_count}"))),
         });
+
+        let (events, mut evt_diags) = windows::tampering::query_tampering_events();
+        win.event_log_entries = events;
+        diagnostics.append(&mut evt_diags);
+
+        let (usb_events, mut usb_diags) = windows::tampering::query_usb_events();
+        win.usb_events = usb_events;
+        diagnostics.append(&mut usb_diags);
+
+        let t = Instant::now();
+        match windows::tampering::query_watched_services() {
+            Ok(svcs) => {
+                win.services = svcs;
+                diagnostics.push(CollectorDiagnostic {
+                    module: "windows.services".to_string(),
+                    status: CollectorStatus::Ok,
+                    duration_ms: t.elapsed().as_millis() as u64,
+                    detail: None,
+                });
+            }
+            Err(err) => diagnostics.push(CollectorDiagnostic {
+                module: "windows.services".to_string(),
+                status: CollectorStatus::Error,
+                duration_ms: t.elapsed().as_millis() as u64,
+                detail: Some(err),
+            }),
+        }
+
+        win.enable_prefetcher = windows::tampering::read_enable_prefetcher();
 
         let boot_time = windows::boot_time_utc();
 
@@ -264,13 +325,16 @@ pub fn collect_os_artifacts(
 
         let t = Instant::now();
         match windows::artifacts::collect_prefetch_entries(&win.bam_entries, boot_time) {
-            Ok(entries) => {
+            Ok((entries, files)) => {
+                let pf_count = entries.len();
+                let probed_count = files.len();
                 win.prefetch_entries = entries;
+                win.prefetch_files = files;
                 diagnostics.push(CollectorDiagnostic {
                     module: "windows.prefetch".to_string(),
                     status: CollectorStatus::Ok,
                     duration_ms: t.elapsed().as_millis() as u64,
-                    detail: None,
+                    detail: Some(format!("pf: {pf_count}, pliki: {probed_count}")),
                 });
             }
             Err((status, detail)) => diagnostics.push(CollectorDiagnostic {
@@ -280,6 +344,51 @@ pub fn collect_os_artifacts(
                 detail: Some(detail),
             }),
         }
+
+        let t = Instant::now();
+        let dns_snap = windows::dns::read_dns_cache();
+        let domain_count = dns_snap.domains.len();
+        win.dns_cache = dns_snap.domains;
+        diagnostics.push(CollectorDiagnostic {
+            module: "windows.dns_cache".to_string(),
+            status: CollectorStatus::Ok,
+            duration_ms: t.elapsed().as_millis() as u64,
+            detail: Some(format!("domeny: {domain_count}")),
+        });
+
+        let t = Instant::now();
+        let jre_usage = windows::extra::collect_jre_usage();
+        let jre_files = jre_usage.files.len();
+        win.jre_usage = Some(jre_usage);
+        diagnostics.push(CollectorDiagnostic {
+            module: "windows.jre_usage".to_string(),
+            status: CollectorStatus::Ok,
+            duration_ms: t.elapsed().as_millis() as u64,
+            detail: Some(format!("pliki: {jre_files}")),
+        });
+
+        let t = Instant::now();
+        let shell_history = windows::extra::collect_shell_history();
+        let hist_lines = shell_history.lines.len();
+        win.shell_history = Some(shell_history);
+        diagnostics.push(CollectorDiagnostic {
+            module: "windows.shell_history".to_string(),
+            status: CollectorStatus::Ok,
+            duration_ms: t.elapsed().as_millis() as u64,
+            detail: Some(format!("linie: {hist_lines}")),
+        });
+
+        let t = Instant::now();
+        let svc_strings = windows::extra::collect_service_strings(&win.services);
+        let dps_n = svc_strings.dps_entries.len();
+        let pca_n = svc_strings.pcasvc_paths.len();
+        win.service_strings = Some(svc_strings);
+        diagnostics.push(CollectorDiagnostic {
+            module: "windows.service_strings".to_string(),
+            status: CollectorStatus::Ok,
+            duration_ms: t.elapsed().as_millis() as u64,
+            detail: Some(format!("dps: {dps_n}, pcasvc: {pca_n}")),
+        });
 
         let t = Instant::now();
         win.removable_drives = windows::artifacts::collect_drives();
@@ -292,22 +401,25 @@ pub fn collect_os_artifacts(
             detail: None,
         });
 
-        OsArtifacts::Windows(Box::new(win))
+        (OsArtifacts::Windows(Box::new(win)), dns_snap.ip_map)
     }
 
     #[cfg(target_os = "linux")]
     {
-        let _ = game_dirs;
-        OsArtifacts::Linux(Box::new(linux::collect_linux_artifacts(
-            java_pids,
-            java_meta,
-            diagnostics,
-        )))
+        let _ = (game_dirs, pre_jcmd);
+        (
+            OsArtifacts::Linux(Box::new(linux::collect_linux_artifacts(
+                java_pids,
+                java_meta,
+                diagnostics,
+            ))),
+            HashMap::new(),
+        )
     }
 
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = (java_pids, java_meta, game_dirs, diagnostics);
-        OsArtifacts::Unsupported
+        let _ = (java_pids, java_meta, game_dirs, pre_jcmd, diagnostics);
+        (OsArtifacts::Unsupported, HashMap::new())
     }
 }

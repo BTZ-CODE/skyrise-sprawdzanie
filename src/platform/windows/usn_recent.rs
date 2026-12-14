@@ -200,7 +200,10 @@ fn read_volume_tail(
                 continue;
             }
             let lower = rec.file_name.to_ascii_lowercase();
-            if !WATCHED_EXTS.iter().any(|ext| lower.ends_with(ext)) {
+            let watched_ext = WATCHED_EXTS.iter().any(|ext| lower.ends_with(ext));
+            let maybe_jre_usage =
+                lower == ".oracle_jre_usage" || lower.ends_with(".timestamp");
+            if !watched_ext && !maybe_jre_usage {
                 continue;
             }
 
@@ -216,6 +219,17 @@ fn read_volume_tail(
                     format!("{dir}\\{}", rec.file_name)
                 }
             });
+
+            if !watched_ext {
+                let in_jre_usage = full_path
+                    .as_deref()
+                    .unwrap_or(&rec.file_name)
+                    .to_ascii_lowercase()
+                    .contains(".oracle_jre_usage");
+                if !in_jre_usage {
+                    continue;
+                }
+            }
 
             let check_path = full_path.as_deref().unwrap_or(&rec.file_name);
             if privacy::is_forbidden_path(Path::new(check_path)) {
@@ -441,7 +455,6 @@ mod tests {
             USN_REASON_FILE_DELETE,
             "cheat.jar",
         ));
-        // Uszkodzony rekord z RecordLength wykraczającym poza bufor:
         let mut bad = vec![0u8; 64];
         bad[0..4].copy_from_slice(&9999u32.to_le_bytes());
         buf.extend(bad);

@@ -161,6 +161,36 @@ static JWT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}").unwrap()
 });
 
+static SHELL_SINGLE_DASH_SECRET_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(-(?:[A-Za-z0-9._-]*(?:token|secret|password|passwd|apikey|api_key|credential)|pass|pwd))\s+("[^"]*"|'[^']*'|\S+)"#,
+    )
+    .unwrap()
+});
+
+static SHELL_ASSIGN_SECRET_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(\$?(?:env:)?[A-Za-z0-9._-]*(?:token|secret|password|passwd|apikey|api_key|access_key)[A-Za-z0-9._-]*\s*[:=]\s*)("[^"]*"|'[^']*'|\S+)"#,
+    )
+    .unwrap()
+});
+
+static SHELL_AUTH_HEADER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(Bearer|Basic|Token)\s+([A-Za-z0-9._~+/=-]{8,})"#).unwrap()
+});
+
+static SHELL_SECURE_STRING_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(ConvertTo-SecureString\s+)("[^"]*"|'[^']*'|\S+)"#).unwrap()
+});
+
+static SHELL_URL_CREDS_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(https?://)([^/\s:@]+:[^/\s@]+)@").unwrap());
+
+static SHELL_KNOWN_TOKEN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat|glpat|sk|xoxb|xoxp|AKIA)[A-Za-z0-9_-]{12,}\b")
+        .unwrap()
+});
+
 pub fn redact_command_line(raw: &str) -> String {
     let step1 = FLAG_SPACE_REGEX.replace_all(raw, |caps: &regex::Captures<'_>| {
         format!("{} {}", &caps[1], REDACTED_PLACEHOLDER)
@@ -170,6 +200,28 @@ pub fn redact_command_line(raw: &str) -> String {
     });
     JWT_REGEX
         .replace_all(&step2, REDACTED_PLACEHOLDER)
+        .into_owned()
+}
+
+pub fn redact_shell_line(raw: &str) -> String {
+    let step1 = redact_command_line(raw);
+    let step2 = SHELL_SINGLE_DASH_SECRET_REGEX.replace_all(&step1, |caps: &regex::Captures<'_>| {
+        format!("{} {}", &caps[1], REDACTED_PLACEHOLDER)
+    });
+    let step3 = SHELL_ASSIGN_SECRET_REGEX.replace_all(&step2, |caps: &regex::Captures<'_>| {
+        format!("{}{}", &caps[1], REDACTED_PLACEHOLDER)
+    });
+    let step4 = SHELL_AUTH_HEADER_REGEX.replace_all(&step3, |caps: &regex::Captures<'_>| {
+        format!("{} {}", &caps[1], REDACTED_PLACEHOLDER)
+    });
+    let step5 = SHELL_SECURE_STRING_REGEX.replace_all(&step4, |caps: &regex::Captures<'_>| {
+        format!("{}{}", &caps[1], REDACTED_PLACEHOLDER)
+    });
+    let step6 = SHELL_URL_CREDS_REGEX.replace_all(&step5, |caps: &regex::Captures<'_>| {
+        format!("{}{}@", &caps[1], REDACTED_PLACEHOLDER)
+    });
+    SHELL_KNOWN_TOKEN_REGEX
+        .replace_all(&step6, REDACTED_PLACEHOLDER)
         .into_owned()
 }
 
@@ -267,6 +319,38 @@ mod tests {
         for p in allowed {
             assert!(!is_forbidden_path(Path::new(p)), "should allow: {p}");
             assert!(assert_safe_read_path(Path::new(p)).is_ok());
+        }
+    }
+
+    #[test]
+    fn redacts_powershell_secrets_and_tokens() {
+        let cases = [
+            (
+                r#"$env:API_TOKEN = "secret_tok_999""#,
+                "secret_tok_999",
+            ),
+            (
+                r#"Invoke-RestMethod -Headers @{Authorization="Bearer abcdef1234567890"}"#,
+                "abcdef1234567890",
+            ),
+            (
+                r#"ConvertTo-SecureString "MySuperPass123" -AsPlainText -Force"#,
+                "MySuperPass123",
+            ),
+            (
+                r#"git clone https://user:ghp_1234567890abcdef1234@github.com/org/repo.git"#,
+                "ghp_1234567890abcdef1234",
+            ),
+            (
+                r#"ssh-tool -Password mypass123 host"#,
+                "mypass123",
+            ),
+        ];
+
+        for (raw, secret) in cases {
+            let clean = redact_shell_line(raw);
+            assert!(!clean.contains(secret), "leaked secret in: {clean}");
+            assert!(clean.contains(REDACTED_PLACEHOLDER));
         }
     }
 }
