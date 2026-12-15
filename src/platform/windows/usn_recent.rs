@@ -29,6 +29,8 @@ const USN_READ_BUDGET: Duration = Duration::from_millis(1500);
 const USN_WINDOW_MINUTES: i64 = 30;
 pub const MAX_USN_EVENTS: usize = 300;
 const USN_READ_BUF_SIZE: usize = 64 * 1024;
+const MAX_FRN_WALK_DEPTH: usize = 64;
+const DELETED_ROOT_PREFIX: &str = "<deleted>";
 
 const WATCHED_REASONS: u32 = USN_REASON_FILE_CREATE
     | USN_REASON_FILE_DELETE
@@ -49,6 +51,12 @@ pub struct ParsedUsnRecord {
 }
 
 #[derive(Debug, Clone)]
+struct FrnEntry {
+    parent_frn: u64,
+    name: String,
+}
+
+#[derive(Debug, Clone)]
 struct PendingRename {
     timestamp_utc: DateTime<Utc>,
     parent_frn: u64,
@@ -56,11 +64,114 @@ struct PendingRename {
     file_name: String,
 }
 
+#[derive(Debug, Clone)]
+enum DeferredUsnEvent {
+    PairedRename {
+        old: PendingRename,
+        new: ParsedUsnRecord,
+    },
+    Single {
+        rec: ParsedUsnRecord,
+        set_old_path: bool,
+        set_new_path: bool,
+    },
+}
+
+struct FrnPathResolver<'a, F> {
+    frn_map: &'a HashMap<u64, FrnEntry>,
+    resolve_disk_dir: &'a mut F,
+    disk_cache: HashMap<u64, Option<String>>,
+    resolved_cache: HashMap<u64, Option<String>>,
+}
+
+impl<'a, F> FrnPathResolver<'a, F>
+where
+    F: FnMut(u64) -> Option<String>,
+{
+    fn new(frn_map: &'a HashMap<u64, FrnEntry>, resolve_disk_dir: &'a mut F) -> Self {
+        Self {
+            frn_map,
+            resolve_disk_dir,
+            disk_cache: HashMap::new(),
+            resolved_cache: HashMap::new(),
+        }
+    }
+
+    fn lookup_disk(&mut self, frn: u64) -> Option<String> {
+        if let Some(cached) = self.disk_cache.get(&frn) {
+            return cached.clone();
+        }
+        let resolved = (self.resolve_disk_dir)(frn);
+        self.disk_cache.insert(frn, resolved.clone());
+        resolved
+    }
+
+    fn resolve_dir(&mut self, target_frn: u64) -> Option<String> {
+        if let Some(cached) = self.resolved_cache.get(&target_frn) {
+            return cached.clone();
+        }
+
+        let resolved = self.resolve_dir_uncached(target_frn);
+        self.resolved_cache.insert(target_frn, resolved.clone());
+        resolved
+    }
+
+    fn resolve_dir_uncached(&mut self, target_frn: u64) -> Option<String> {
+        let mut chain: Vec<(u64, &str)> = Vec::new();
+        let mut visited: Vec<u64> = Vec::new();
+        let mut cur = target_frn;
+
+        while chain.len() < MAX_FRN_WALK_DEPTH {
+            if visited.contains(&cur) {
+                break;
+            }
+            let Some(entry) = self.frn_map.get(&cur) else {
+                break;
+            };
+            visited.push(cur);
+            chain.push((cur, entry.name.as_str()));
+            if entry.parent_frn == cur {
+                break;
+            }
+            cur = entry.parent_frn;
+        }
+
+        if !visited.contains(&cur)
+            && let Some(base) = self.lookup_disk(cur)
+        {
+            return Some(join_path_segments(
+                &base,
+                chain.iter().rev().map(|(_, name)| *name),
+            ));
+        }
+
+        for idx in (0..chain.len()).rev() {
+            let (ancestor_frn, _) = chain[idx];
+            if let Some(base) = self.lookup_disk(ancestor_frn) {
+                return Some(join_path_segments(
+                    &base,
+                    chain[..idx].iter().rev().map(|(_, name)| *name),
+                ));
+            }
+        }
+
+        if !chain.is_empty() {
+            return Some(join_path_segments(
+                DELETED_ROOT_PREFIX,
+                chain.iter().rev().map(|(_, name)| *name),
+            ));
+        }
+
+        None
+    }
+}
+
 struct VolumeUsnProcessor {
     volume: String,
     cutoff: DateTime<Utc>,
+    frn_map: HashMap<u64, FrnEntry>,
     pending_renames: HashMap<u64, PendingRename>,
-    events: Vec<UsnRecentEvent>,
+    deferred_events: Vec<DeferredUsnEvent>,
 }
 
 impl VolumeUsnProcessor {
@@ -68,15 +179,23 @@ impl VolumeUsnProcessor {
         Self {
             volume,
             cutoff,
+            frn_map: HashMap::new(),
             pending_renames: HashMap::new(),
-            events: Vec::new(),
+            deferred_events: Vec::new(),
         }
     }
 
-    fn push_record<F>(&mut self, rec: ParsedUsnRecord, resolve_parent: &mut F)
-    where
-        F: FnMut(u64) -> Option<String>,
-    {
+    fn push_record(&mut self, rec: ParsedUsnRecord) {
+        if !rec.file_name.is_empty() {
+            self.frn_map.insert(
+                rec.file_frn,
+                FrnEntry {
+                    parent_frn: rec.parent_frn,
+                    name: rec.file_name.clone(),
+                },
+            );
+        }
+
         if rec.timestamp_utc < self.cutoff || (rec.reason & WATCHED_REASONS) == 0 {
             return;
         }
@@ -93,95 +212,33 @@ impl VolumeUsnProcessor {
                 file_name: rec.file_name,
             };
             if let Some(prev) = self.pending_renames.insert(file_frn, pending) {
-                self.emit_standalone_rename_old(file_frn, prev, resolve_parent);
+                self.queue_standalone_rename_old(file_frn, prev);
             }
             return;
         }
 
         if is_rename_new {
             if let Some(old) = self.pending_renames.remove(&rec.file_frn) {
-                self.emit_paired_rename(old, rec, resolve_parent);
+                self.queue_paired_rename(old, rec);
             } else {
-                self.emit_single_record(rec, false, true, resolve_parent);
+                self.queue_single_record(rec, false, true);
             }
             return;
         }
 
-        self.emit_single_record(rec, false, false, resolve_parent);
+        self.queue_single_record(rec, false, false);
     }
 
-    fn finish<F>(mut self, resolve_parent: &mut F) -> Vec<UsnRecentEvent>
-    where
-        F: FnMut(u64) -> Option<String>,
-    {
-        let remaining: Vec<(u64, PendingRename)> = self.pending_renames.drain().collect();
-        for (frn, old) in remaining {
-            self.emit_standalone_rename_old(frn, old, resolve_parent);
-        }
-        self.events
-    }
-
-    fn emit_paired_rename<F>(
-        &mut self,
-        old: PendingRename,
-        new: ParsedUsnRecord,
-        resolve_parent: &mut F,
-    ) where
-        F: FnMut(u64) -> Option<String>,
-    {
+    fn queue_paired_rename(&mut self, old: PendingRename, new: ParsedUsnRecord) {
         if !is_watched_name_candidate(&old.file_name) && !is_watched_name_candidate(&new.file_name)
         {
             return;
         }
-
-        let old_full = join_parent_dir(resolve_parent(old.parent_frn), &old.file_name);
-        let new_full = join_parent_dir(resolve_parent(new.parent_frn), &new.file_name);
-
-        let old_watched = matches_watched_file(&old.file_name, old_full.as_deref());
-        let new_watched = matches_watched_file(&new.file_name, new_full.as_deref());
-        if !old_watched && !new_watched {
-            return;
-        }
-
-        let old_check = old_full.as_deref().unwrap_or(&old.file_name);
-        let new_check = new_full.as_deref().unwrap_or(&new.file_name);
-        if privacy::is_forbidden_path(Path::new(old_check))
-            || privacy::is_forbidden_path(Path::new(new_check))
-        {
-            return;
-        }
-
-        let old_interesting =
-            old_watched && !is_usn_noise_path(&old.file_name, old_full.as_deref());
-        let new_interesting =
-            new_watched && !is_usn_noise_path(&new.file_name, new_full.as_deref());
-        if !old_interesting && !new_interesting {
-            return;
-        }
-
-        let old_path = old_full.unwrap_or(old.file_name);
-        let new_path = new_full.clone().unwrap_or_else(|| new.file_name.clone());
-
-        self.events.push(UsnRecentEvent {
-            timestamp_utc: new.timestamp_utc,
-            volume: self.volume.clone(),
-            file_name: new.file_name,
-            full_path: new_full,
-            reasons: reason_names(old.reason | new.reason),
-            old_path: Some(old_path),
-            new_path: Some(new_path),
-            file_frn: Some(new.file_frn),
-        });
+        self.deferred_events
+            .push(DeferredUsnEvent::PairedRename { old, new });
     }
 
-    fn emit_standalone_rename_old<F>(
-        &mut self,
-        file_frn: u64,
-        old: PendingRename,
-        resolve_parent: &mut F,
-    ) where
-        F: FnMut(u64) -> Option<String>,
-    {
+    fn queue_standalone_rename_old(&mut self, file_frn: u64, old: PendingRename) {
         let rec = ParsedUsnRecord {
             file_frn,
             parent_frn: old.parent_frn,
@@ -189,52 +246,150 @@ impl VolumeUsnProcessor {
             reason: old.reason,
             file_name: old.file_name,
         };
-        self.emit_single_record(rec, true, false, resolve_parent);
+        self.queue_single_record(rec, true, false);
     }
 
-    fn emit_single_record<F>(
+    fn queue_single_record(
         &mut self,
         rec: ParsedUsnRecord,
         set_old_path: bool,
         set_new_path: bool,
-        resolve_parent: &mut F,
-    ) where
-        F: FnMut(u64) -> Option<String>,
-    {
+    ) {
         if !is_watched_name_candidate(&rec.file_name) {
             return;
         }
-
-        let full_path = join_parent_dir(resolve_parent(rec.parent_frn), &rec.file_name);
-        if !matches_watched_file(&rec.file_name, full_path.as_deref()) {
-            return;
-        }
-
-        let check_path = full_path.as_deref().unwrap_or(&rec.file_name);
-        if privacy::is_forbidden_path(Path::new(check_path)) {
-            return;
-        }
-
-        if is_usn_noise_path(&rec.file_name, full_path.as_deref()) {
-            return;
-        }
-
-        let old_path =
-            set_old_path.then(|| full_path.clone().unwrap_or_else(|| rec.file_name.clone()));
-        let new_path =
-            set_new_path.then(|| full_path.clone().unwrap_or_else(|| rec.file_name.clone()));
-
-        self.events.push(UsnRecentEvent {
-            timestamp_utc: rec.timestamp_utc,
-            volume: self.volume.clone(),
-            file_name: rec.file_name,
-            full_path,
-            reasons: reason_names(rec.reason),
-            old_path,
-            new_path,
-            file_frn: Some(rec.file_frn),
+        self.deferred_events.push(DeferredUsnEvent::Single {
+            rec,
+            set_old_path,
+            set_new_path,
         });
     }
+
+    fn finish<F>(mut self, resolve_disk_dir: &mut F) -> Vec<UsnRecentEvent>
+    where
+        F: FnMut(u64) -> Option<String>,
+    {
+        let remaining: Vec<(u64, PendingRename)> = self.pending_renames.drain().collect();
+        for (frn, old) in remaining {
+            self.queue_standalone_rename_old(frn, old);
+        }
+
+        let mut resolver = FrnPathResolver::new(&self.frn_map, resolve_disk_dir);
+        let mut events = Vec::with_capacity(self.deferred_events.len());
+
+        for item in self.deferred_events {
+            match item {
+                DeferredUsnEvent::PairedRename { old, new } => {
+                    if let Some(ev) = emit_paired_rename(&self.volume, old, new, &mut resolver) {
+                        events.push(ev);
+                    }
+                }
+                DeferredUsnEvent::Single {
+                    rec,
+                    set_old_path,
+                    set_new_path,
+                } => {
+                    if let Some(ev) = emit_single_record(
+                        &self.volume,
+                        rec,
+                        set_old_path,
+                        set_new_path,
+                        &mut resolver,
+                    ) {
+                        events.push(ev);
+                    }
+                }
+            }
+        }
+
+        events
+    }
+}
+
+fn emit_paired_rename<F>(
+    volume: &str,
+    old: PendingRename,
+    new: ParsedUsnRecord,
+    resolver: &mut FrnPathResolver<'_, F>,
+) -> Option<UsnRecentEvent>
+where
+    F: FnMut(u64) -> Option<String>,
+{
+    let old_full = join_parent_dir(resolver.resolve_dir(old.parent_frn), &old.file_name);
+    let new_full = join_parent_dir(resolver.resolve_dir(new.parent_frn), &new.file_name);
+
+    let old_watched = matches_watched_file(&old.file_name, old_full.as_deref());
+    let new_watched = matches_watched_file(&new.file_name, new_full.as_deref());
+    if !old_watched && !new_watched {
+        return None;
+    }
+
+    let old_check = old_full.as_deref().unwrap_or(&old.file_name);
+    let new_check = new_full.as_deref().unwrap_or(&new.file_name);
+    if privacy::is_forbidden_path(Path::new(old_check))
+        || privacy::is_forbidden_path(Path::new(new_check))
+    {
+        return None;
+    }
+
+    let old_interesting = old_watched && !is_usn_noise_path(&old.file_name, old_full.as_deref());
+    let new_interesting = new_watched && !is_usn_noise_path(&new.file_name, new_full.as_deref());
+    if !old_interesting && !new_interesting {
+        return None;
+    }
+
+    let old_path = old_full.unwrap_or(old.file_name);
+    let new_path = new_full.clone().unwrap_or_else(|| new.file_name.clone());
+
+    Some(UsnRecentEvent {
+        timestamp_utc: new.timestamp_utc,
+        volume: volume.to_string(),
+        file_name: new.file_name,
+        full_path: new_full,
+        reasons: reason_names(old.reason | new.reason),
+        old_path: Some(old_path),
+        new_path: Some(new_path),
+        file_frn: Some(new.file_frn),
+    })
+}
+
+fn emit_single_record<F>(
+    volume: &str,
+    rec: ParsedUsnRecord,
+    set_old_path: bool,
+    set_new_path: bool,
+    resolver: &mut FrnPathResolver<'_, F>,
+) -> Option<UsnRecentEvent>
+where
+    F: FnMut(u64) -> Option<String>,
+{
+    let full_path = join_parent_dir(resolver.resolve_dir(rec.parent_frn), &rec.file_name);
+    if !matches_watched_file(&rec.file_name, full_path.as_deref()) {
+        return None;
+    }
+
+    let check_path = full_path.as_deref().unwrap_or(&rec.file_name);
+    if privacy::is_forbidden_path(Path::new(check_path)) {
+        return None;
+    }
+
+    if is_usn_noise_path(&rec.file_name, full_path.as_deref()) {
+        return None;
+    }
+
+    let old_path = set_old_path.then(|| full_path.clone().unwrap_or_else(|| rec.file_name.clone()));
+    let new_path = set_new_path.then(|| full_path.clone().unwrap_or_else(|| rec.file_name.clone()));
+
+    Some(UsnRecentEvent {
+        timestamp_utc: rec.timestamp_utc,
+        volume: volume.to_string(),
+        file_name: rec.file_name,
+        full_path,
+        reasons: reason_names(rec.reason),
+        old_path,
+        new_path,
+        file_frn: Some(rec.file_frn),
+    })
 }
 
 pub fn process_usn_records<F>(
@@ -248,7 +403,7 @@ where
 {
     let mut proc = VolumeUsnProcessor::new(volume.to_string(), cutoff);
     for rec in records {
-        proc.push_record(rec, &mut resolve_parent);
+        proc.push_record(rec);
     }
     proc.finish(&mut resolve_parent)
 }
@@ -272,6 +427,20 @@ fn matches_watched_file(file_name: &str, full_path: Option<&str>) -> bool {
             .contains(".oracle_jre_usage");
     }
     false
+}
+
+fn join_path_segments<'a>(base: &str, segments: impl IntoIterator<Item = &'a str>) -> String {
+    let mut out = base.to_string();
+    for seg in segments {
+        if seg.is_empty() {
+            continue;
+        }
+        if !out.is_empty() && !out.ends_with('\\') {
+            out.push('\\');
+        }
+        out.push_str(seg);
+    }
+    out
 }
 
 fn join_parent_dir(parent_dir: Option<String>, file_name: &str) -> Option<String> {
@@ -453,7 +622,6 @@ fn read_volume_tail(
 
     let mut current_usn = journal.FirstUsn;
     let mut read_buf = vec![0u8; USN_READ_BUF_SIZE];
-    let mut parent_cache: HashMap<u64, Option<String>> = HashMap::new();
     let mut processor = VolumeUsnProcessor::new(volume.clone(), cutoff);
 
     while Instant::now() < deadline && current_usn < journal.NextUsn {
@@ -499,25 +667,13 @@ fn read_volume_tail(
         }
         current_usn = next_usn;
 
-        let mut resolve_parent = |parent_frn: u64| {
-            parent_cache
-                .entry(parent_frn)
-                .or_insert_with(|| resolve_parent_dir(handle, parent_frn))
-                .clone()
-        };
-
         for rec in parse_usn_record_v2_buffer(&slice[8..]) {
-            processor.push_record(rec, &mut resolve_parent);
+            processor.push_record(rec);
         }
     }
 
-    let mut resolve_parent = |parent_frn: u64| {
-        parent_cache
-            .entry(parent_frn)
-            .or_insert_with(|| resolve_parent_dir(handle, parent_frn))
-            .clone()
-    };
-    out.extend(processor.finish(&mut resolve_parent));
+    let mut resolve_disk_dir = |parent_frn: u64| resolve_parent_dir(handle, parent_frn);
+    out.extend(processor.finish(&mut resolve_disk_dir));
 
     Ok(())
 }
@@ -962,6 +1118,283 @@ mod tests {
             final_events
                 .iter()
                 .all(|e| e.file_name.starts_with("real_mod_"))
+        );
+    }
+
+    #[test]
+    fn reconstructs_full_paths_when_parent_dirs_are_deleted_after_files() {
+        let base = DateTime::from_timestamp(1_765_627_200, 123_456_700).unwrap();
+        let cutoff = base - chrono::Duration::minutes(5);
+        let ts_rise = base;
+        let ts_nvspcap = base + chrono::Duration::milliseconds(40);
+        let ts_butils = base + chrono::Duration::milliseconds(90);
+
+        let records = vec![
+            // Files deleted FIRST (NTFS always deletes children before removing parent dirs)
+            ParsedUsnRecord {
+                file_frn: 4001,
+                parent_frn: 300,
+                timestamp_utc: ts_rise,
+                reason: USN_REASON_FILE_DELETE,
+                file_name: "Rise.dll".to_string(),
+            },
+            ParsedUsnRecord {
+                file_frn: 4002,
+                parent_frn: 300,
+                timestamp_utc: ts_nvspcap,
+                reason: USN_REASON_FILE_DELETE,
+                file_name: "nvspcap64.dll".to_string(),
+            },
+            ParsedUsnRecord {
+                file_frn: 4003,
+                parent_frn: 301,
+                timestamp_utc: ts_butils,
+                reason: USN_REASON_FILE_DELETE,
+                file_name: "butils.dll".to_string(),
+            },
+            // Parent directories deleted AFTER the files inside them
+            ParsedUsnRecord {
+                file_frn: 300,
+                parent_frn: 200,
+                timestamp_utc: base + chrono::Duration::milliseconds(150),
+                reason: USN_REASON_FILE_DELETE,
+                file_name: "UpdateTmp".to_string(),
+            },
+            ParsedUsnRecord {
+                file_frn: 301,
+                parent_frn: 200,
+                timestamp_utc: base + chrono::Duration::milliseconds(160),
+                reason: USN_REASON_FILE_DELETE,
+                file_name: "OverwolfBin".to_string(),
+            },
+            ParsedUsnRecord {
+                file_frn: 200,
+                parent_frn: 50,
+                timestamp_utc: base + chrono::Duration::milliseconds(200),
+                reason: USN_REASON_FILE_DELETE,
+                file_name: "NvidiaApp".to_string(),
+            },
+        ];
+
+        let mut disk_calls = 0usize;
+        let events = process_usn_records("C:", cutoff, records, |frn| {
+            disk_calls += 1;
+            match frn {
+                50 => Some(r"C:\ProgramData\NVIDIA Corporation".to_string()),
+                _ => None,
+            }
+        });
+
+        assert_eq!(events.len(), 3);
+        assert_eq!(disk_calls, 1, "surviving root FRN should be probed once");
+        assert_eq!(
+            events[0].full_path.as_deref(),
+            Some(r"C:\ProgramData\NVIDIA Corporation\NvidiaApp\UpdateTmp\Rise.dll")
+        );
+        assert_eq!(events[0].timestamp_utc, ts_rise);
+        assert_eq!(
+            events[1].full_path.as_deref(),
+            Some(r"C:\ProgramData\NVIDIA Corporation\NvidiaApp\UpdateTmp\nvspcap64.dll")
+        );
+        assert_eq!(events[1].timestamp_utc, ts_nvspcap);
+        assert_eq!(
+            events[2].full_path.as_deref(),
+            Some(r"C:\ProgramData\NVIDIA Corporation\NvidiaApp\OverwolfBin\butils.dll")
+        );
+        assert_eq!(events[2].timestamp_utc, ts_butils);
+    }
+
+    #[test]
+    fn uses_pre_cutoff_directory_records_and_deleted_root_fallback() {
+        let base = DateTime::from_timestamp(1_765_627_200, 0).unwrap();
+        let cutoff = base - chrono::Duration::minutes(5);
+        let pre_cutoff = cutoff - chrono::Duration::hours(2);
+
+        let records = vec![
+            // Directory created long before the 30-min reporting cutoff
+            ParsedUsnRecord {
+                file_frn: 100,
+                parent_frn: 10,
+                timestamp_utc: pre_cutoff,
+                reason: USN_REASON_FILE_CREATE,
+                file_name: "NvidiaApp".to_string(),
+            },
+            ParsedUsnRecord {
+                file_frn: 101,
+                parent_frn: 100,
+                timestamp_utc: pre_cutoff + chrono::Duration::seconds(1),
+                reason: USN_REASON_FILE_CREATE,
+                file_name: "staging".to_string(),
+            },
+            // Directory renamed before deletion
+            ParsedUsnRecord {
+                file_frn: 101,
+                parent_frn: 100,
+                timestamp_utc: base - chrono::Duration::seconds(10),
+                reason: USN_REASON_RENAME_OLD_NAME,
+                file_name: "staging".to_string(),
+            },
+            ParsedUsnRecord {
+                file_frn: 101,
+                parent_frn: 100,
+                timestamp_utc: base - chrono::Duration::seconds(10),
+                reason: USN_REASON_RENAME_NEW_NAME,
+                file_name: "Installer".to_string(),
+            },
+            // File deleted inside the directory whose root (10) no longer exists on disk
+            ParsedUsnRecord {
+                file_frn: 500,
+                parent_frn: 101,
+                timestamp_utc: base,
+                reason: USN_REASON_FILE_DELETE,
+                file_name: "Rise.dll".to_string(),
+            },
+        ];
+
+        let events = process_usn_records("C:", cutoff, records, |_| None);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].full_path.as_deref(),
+            Some(r"<deleted>\NvidiaApp\Installer\Rise.dll")
+        );
+        assert_eq!(events[0].timestamp_utc, base);
+    }
+
+    #[test]
+    fn resolves_surviving_intermediate_ancestor_and_handles_cycles_and_volume_root() {
+        let base = DateTime::from_timestamp(1_765_627_200, 0).unwrap();
+        let cutoff = base - chrono::Duration::minutes(5);
+
+        let records = vec![
+            // Chain where root 50 is gone, but intermediate dir 100 still exists on disk
+            ParsedUsnRecord {
+                file_frn: 100,
+                parent_frn: 50,
+                timestamp_utc: base,
+                reason: USN_REASON_FILE_CREATE,
+                file_name: "Overwolf".to_string(),
+            },
+            ParsedUsnRecord {
+                file_frn: 200,
+                parent_frn: 100,
+                timestamp_utc: base,
+                reason: USN_REASON_FILE_DELETE,
+                file_name: "0.260.0.1".to_string(),
+            },
+            ParsedUsnRecord {
+                file_frn: 300,
+                parent_frn: 200,
+                timestamp_utc: base,
+                reason: USN_REASON_FILE_DELETE,
+                file_name: "butils.dll".to_string(),
+            },
+            // Cycle: 800 -> 801 -> 800 (neither on disk)
+            ParsedUsnRecord {
+                file_frn: 800,
+                parent_frn: 801,
+                timestamp_utc: base,
+                reason: USN_REASON_FILE_DELETE,
+                file_name: "LoopA".to_string(),
+            },
+            ParsedUsnRecord {
+                file_frn: 801,
+                parent_frn: 800,
+                timestamp_utc: base,
+                reason: USN_REASON_FILE_DELETE,
+                file_name: "LoopB".to_string(),
+            },
+            ParsedUsnRecord {
+                file_frn: 802,
+                parent_frn: 800,
+                timestamp_utc: base,
+                reason: USN_REASON_FILE_DELETE,
+                file_name: "cyclic.dll".to_string(),
+            },
+            // Volume root with trailing backslash
+            ParsedUsnRecord {
+                file_frn: 900,
+                parent_frn: 5,
+                timestamp_utc: base,
+                reason: USN_REASON_FILE_DELETE,
+                file_name: "TempRoot".to_string(),
+            },
+            ParsedUsnRecord {
+                file_frn: 901,
+                parent_frn: 900,
+                timestamp_utc: base,
+                reason: USN_REASON_FILE_DELETE,
+                file_name: "root_child.dll".to_string(),
+            },
+        ];
+
+        let events = process_usn_records("C:", cutoff, records, |frn| match frn {
+            100 => Some(r"C:\Program Files (x86)\Overwolf".to_string()),
+            5 => Some(r"C:\".to_string()),
+            _ => None,
+        });
+
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events[0].full_path.as_deref(),
+            Some(r"C:\Program Files (x86)\Overwolf\0.260.0.1\butils.dll")
+        );
+        assert_eq!(
+            events[1].full_path.as_deref(),
+            Some(r"<deleted>\LoopB\LoopA\cyclic.dll")
+        );
+        assert_eq!(
+            events[2].full_path.as_deref(),
+            Some(r"C:\TempRoot\root_child.dll")
+        );
+    }
+
+    #[test]
+    fn filters_reconstructed_noise_and_forbidden_paths_for_deleted_dirs() {
+        let base = DateTime::from_timestamp(1_765_627_200, 0).unwrap();
+        let cutoff = base - chrono::Duration::minutes(5);
+
+        let records = vec![
+            // Deleted UUID folder inside C:\Windows\Temp containing dismhost.exe (AV/DISM noise)
+            ParsedUsnRecord {
+                file_frn: 1001,
+                parent_frn: 600,
+                timestamp_utc: base,
+                reason: USN_REASON_FILE_DELETE,
+                file_name: "dismhost.exe".to_string(),
+            },
+            ParsedUsnRecord {
+                file_frn: 600,
+                parent_frn: 60,
+                timestamp_utc: base + chrono::Duration::milliseconds(10),
+                reason: USN_REASON_FILE_DELETE,
+                file_name: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            },
+            // Deleted temp folder inside Google Chrome (privacy-forbidden)
+            ParsedUsnRecord {
+                file_frn: 1002,
+                parent_frn: 700,
+                timestamp_utc: base,
+                reason: USN_REASON_FILE_DELETE,
+                file_name: "chrome_helper.dll".to_string(),
+            },
+            ParsedUsnRecord {
+                file_frn: 700,
+                parent_frn: 70,
+                timestamp_utc: base + chrono::Duration::milliseconds(10),
+                reason: USN_REASON_FILE_DELETE,
+                file_name: "TempUpdate".to_string(),
+            },
+        ];
+
+        let events = process_usn_records("C:", cutoff, records, |frn| match frn {
+            60 => Some(r"C:\Windows\Temp".to_string()),
+            70 => Some(r"C:\Users\Player\AppData\Local\Google\Chrome\User Data".to_string()),
+            _ => None,
+        });
+
+        assert!(
+            events.is_empty(),
+            "reconstructed noise and forbidden paths must be filtered out: {events:?}"
         );
     }
 }
