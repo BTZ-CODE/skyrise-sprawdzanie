@@ -667,7 +667,11 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&base);
 
-        assert!(history.detected_launchers.contains(&"ModrinthApp".to_string()));
+        assert!(
+            history
+                .detected_launchers
+                .contains(&"ModrinthApp".to_string())
+        );
         assert_eq!(history.observed_nicknames, vec!["ActivePlayer"]);
         assert!(
             history

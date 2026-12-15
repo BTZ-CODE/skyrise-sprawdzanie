@@ -128,7 +128,9 @@ pub fn collect_handles_snapshot(java_pids: &HashSet<u32>) -> Result<HandlesSnaps
     let self_guard = OwnedHandle(self_handle);
     let self_handle_val = self_guard.0.0 as usize;
 
-    let dummy_file = std::env::current_exe().ok().and_then(|p| File::open(p).ok());
+    let dummy_file = std::env::current_exe()
+        .ok()
+        .and_then(|p| File::open(p).ok());
     let dummy_file_val = dummy_file.as_ref().map(|f| f.as_raw_handle() as usize);
 
     let buf = query_extended_handles()?;
@@ -150,8 +152,12 @@ pub fn collect_handles_snapshot(java_pids: &HashSet<u32>) -> Result<HandlesSnaps
     drop(self_guard);
     drop(dummy_file);
 
-    let foreign_vm_handles =
-        collect_foreign_vm_handles_from_entries(entries, current_pid, process_type_index, java_pids);
+    let foreign_vm_handles = collect_foreign_vm_handles_from_entries(
+        entries,
+        current_pid,
+        process_type_index,
+        java_pids,
+    );
 
     let open_jars = match file_type_index {
         Some(file_idx) => collect_open_jars_from_entries(entries, file_idx, java_pids),
@@ -471,6 +477,8 @@ mod tests {
         assert!(is_interesting_open_file(r"C:\Users\P\packs\pack.zip"));
         assert!(is_interesting_open_file(r"C:\Users\P\Downloads\helper.dll"));
         assert!(!is_interesting_open_file(r"C:\Windows\System32\ntdll.dll"));
-        assert!(!is_interesting_open_file(r"C:\Users\P\.minecraft\logs\latest.log"));
+        assert!(!is_interesting_open_file(
+            r"C:\Users\P\.minecraft\logs\latest.log"
+        ));
     }
 }

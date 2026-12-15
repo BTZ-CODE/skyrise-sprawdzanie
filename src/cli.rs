@@ -9,6 +9,9 @@ use clap::Parser;
     about = "Skaner do sprawdzania kurewek na cheatach"
 )]
 pub struct Cli {
+    #[arg(long, help = "Uruchom w trybie konsolowym (CLI)")]
+    pub cli: bool,
+
     #[arg(
         short,
         long,
@@ -63,6 +66,10 @@ impl Cli {
     pub fn is_interactive(&self) -> bool {
         self.pin.is_none() && !self.dry_run
     }
+
+    pub fn should_run_cli(&self) -> bool {
+        self.cli || self.dry_run || self.pin.is_some()
+    }
 }
 
 #[cfg(test)]
@@ -95,6 +102,15 @@ mod tests {
     #[test]
     fn detects_interactive_mode_when_no_pin_and_no_dry_run() {
         let cli = Cli::try_parse_from(["mc-triage-client"]).unwrap();
+        assert!(cli.is_interactive());
+        assert!(!cli.should_run_cli());
+    }
+
+    #[test]
+    fn parses_cli_fallback_flag() {
+        let cli = Cli::try_parse_from(["mc-triage-client", "--cli"]).unwrap();
+        assert!(cli.cli);
+        assert!(cli.should_run_cli());
         assert!(cli.is_interactive());
     }
 }

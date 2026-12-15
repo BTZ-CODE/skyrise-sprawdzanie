@@ -27,7 +27,7 @@ use crate::schema::{CollectorStatus, UsnRecentEvent};
 const GENERIC_READ_ACCESS: u32 = 0x8000_0000;
 const USN_READ_BUDGET: Duration = Duration::from_millis(1500);
 const USN_WINDOW_MINUTES: i64 = 30;
-const MAX_USN_EVENTS: usize = 200;
+pub const MAX_USN_EVENTS: usize = 300;
 const USN_READ_BUF_SIZE: usize = 64 * 1024;
 
 const WATCHED_REASONS: u32 = USN_REASON_FILE_CREATE
@@ -41,10 +41,314 @@ const WATCHED_EXTS: &[&str] = &[
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedUsnRecord {
+    pub file_frn: u64,
     pub parent_frn: u64,
     pub timestamp_utc: DateTime<Utc>,
     pub reason: u32,
     pub file_name: String,
+}
+
+#[derive(Debug, Clone)]
+struct PendingRename {
+    timestamp_utc: DateTime<Utc>,
+    parent_frn: u64,
+    reason: u32,
+    file_name: String,
+}
+
+struct VolumeUsnProcessor {
+    volume: String,
+    cutoff: DateTime<Utc>,
+    pending_renames: HashMap<u64, PendingRename>,
+    events: Vec<UsnRecentEvent>,
+}
+
+impl VolumeUsnProcessor {
+    fn new(volume: String, cutoff: DateTime<Utc>) -> Self {
+        Self {
+            volume,
+            cutoff,
+            pending_renames: HashMap::new(),
+            events: Vec::new(),
+        }
+    }
+
+    fn push_record<F>(&mut self, rec: ParsedUsnRecord, resolve_parent: &mut F)
+    where
+        F: FnMut(u64) -> Option<String>,
+    {
+        if rec.timestamp_utc < self.cutoff || (rec.reason & WATCHED_REASONS) == 0 {
+            return;
+        }
+
+        let is_rename_old = (rec.reason & USN_REASON_RENAME_OLD_NAME) != 0;
+        let is_rename_new = (rec.reason & USN_REASON_RENAME_NEW_NAME) != 0;
+
+        if is_rename_old && !is_rename_new {
+            let file_frn = rec.file_frn;
+            let pending = PendingRename {
+                timestamp_utc: rec.timestamp_utc,
+                parent_frn: rec.parent_frn,
+                reason: rec.reason,
+                file_name: rec.file_name,
+            };
+            if let Some(prev) = self.pending_renames.insert(file_frn, pending) {
+                self.emit_standalone_rename_old(file_frn, prev, resolve_parent);
+            }
+            return;
+        }
+
+        if is_rename_new {
+            if let Some(old) = self.pending_renames.remove(&rec.file_frn) {
+                self.emit_paired_rename(old, rec, resolve_parent);
+            } else {
+                self.emit_single_record(rec, false, true, resolve_parent);
+            }
+            return;
+        }
+
+        self.emit_single_record(rec, false, false, resolve_parent);
+    }
+
+    fn finish<F>(mut self, resolve_parent: &mut F) -> Vec<UsnRecentEvent>
+    where
+        F: FnMut(u64) -> Option<String>,
+    {
+        let remaining: Vec<(u64, PendingRename)> = self.pending_renames.drain().collect();
+        for (frn, old) in remaining {
+            self.emit_standalone_rename_old(frn, old, resolve_parent);
+        }
+        self.events
+    }
+
+    fn emit_paired_rename<F>(
+        &mut self,
+        old: PendingRename,
+        new: ParsedUsnRecord,
+        resolve_parent: &mut F,
+    ) where
+        F: FnMut(u64) -> Option<String>,
+    {
+        if !is_watched_name_candidate(&old.file_name) && !is_watched_name_candidate(&new.file_name)
+        {
+            return;
+        }
+
+        let old_full = join_parent_dir(resolve_parent(old.parent_frn), &old.file_name);
+        let new_full = join_parent_dir(resolve_parent(new.parent_frn), &new.file_name);
+
+        let old_watched = matches_watched_file(&old.file_name, old_full.as_deref());
+        let new_watched = matches_watched_file(&new.file_name, new_full.as_deref());
+        if !old_watched && !new_watched {
+            return;
+        }
+
+        let old_check = old_full.as_deref().unwrap_or(&old.file_name);
+        let new_check = new_full.as_deref().unwrap_or(&new.file_name);
+        if privacy::is_forbidden_path(Path::new(old_check))
+            || privacy::is_forbidden_path(Path::new(new_check))
+        {
+            return;
+        }
+
+        let old_interesting =
+            old_watched && !is_usn_noise_path(&old.file_name, old_full.as_deref());
+        let new_interesting =
+            new_watched && !is_usn_noise_path(&new.file_name, new_full.as_deref());
+        if !old_interesting && !new_interesting {
+            return;
+        }
+
+        let old_path = old_full.unwrap_or(old.file_name);
+        let new_path = new_full.clone().unwrap_or_else(|| new.file_name.clone());
+
+        self.events.push(UsnRecentEvent {
+            timestamp_utc: new.timestamp_utc,
+            volume: self.volume.clone(),
+            file_name: new.file_name,
+            full_path: new_full,
+            reasons: reason_names(old.reason | new.reason),
+            old_path: Some(old_path),
+            new_path: Some(new_path),
+            file_frn: Some(new.file_frn),
+        });
+    }
+
+    fn emit_standalone_rename_old<F>(
+        &mut self,
+        file_frn: u64,
+        old: PendingRename,
+        resolve_parent: &mut F,
+    ) where
+        F: FnMut(u64) -> Option<String>,
+    {
+        let rec = ParsedUsnRecord {
+            file_frn,
+            parent_frn: old.parent_frn,
+            timestamp_utc: old.timestamp_utc,
+            reason: old.reason,
+            file_name: old.file_name,
+        };
+        self.emit_single_record(rec, true, false, resolve_parent);
+    }
+
+    fn emit_single_record<F>(
+        &mut self,
+        rec: ParsedUsnRecord,
+        set_old_path: bool,
+        set_new_path: bool,
+        resolve_parent: &mut F,
+    ) where
+        F: FnMut(u64) -> Option<String>,
+    {
+        if !is_watched_name_candidate(&rec.file_name) {
+            return;
+        }
+
+        let full_path = join_parent_dir(resolve_parent(rec.parent_frn), &rec.file_name);
+        if !matches_watched_file(&rec.file_name, full_path.as_deref()) {
+            return;
+        }
+
+        let check_path = full_path.as_deref().unwrap_or(&rec.file_name);
+        if privacy::is_forbidden_path(Path::new(check_path)) {
+            return;
+        }
+
+        if is_usn_noise_path(&rec.file_name, full_path.as_deref()) {
+            return;
+        }
+
+        let old_path =
+            set_old_path.then(|| full_path.clone().unwrap_or_else(|| rec.file_name.clone()));
+        let new_path =
+            set_new_path.then(|| full_path.clone().unwrap_or_else(|| rec.file_name.clone()));
+
+        self.events.push(UsnRecentEvent {
+            timestamp_utc: rec.timestamp_utc,
+            volume: self.volume.clone(),
+            file_name: rec.file_name,
+            full_path,
+            reasons: reason_names(rec.reason),
+            old_path,
+            new_path,
+            file_frn: Some(rec.file_frn),
+        });
+    }
+}
+
+pub fn process_usn_records<F>(
+    volume: &str,
+    cutoff: DateTime<Utc>,
+    records: Vec<ParsedUsnRecord>,
+    mut resolve_parent: F,
+) -> Vec<UsnRecentEvent>
+where
+    F: FnMut(u64) -> Option<String>,
+{
+    let mut proc = VolumeUsnProcessor::new(volume.to_string(), cutoff);
+    for rec in records {
+        proc.push_record(rec, &mut resolve_parent);
+    }
+    proc.finish(&mut resolve_parent)
+}
+
+fn is_watched_name_candidate(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    WATCHED_EXTS.iter().any(|ext| lower.ends_with(ext))
+        || lower == ".oracle_jre_usage"
+        || lower.ends_with(".timestamp")
+}
+
+fn matches_watched_file(file_name: &str, full_path: Option<&str>) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    if WATCHED_EXTS.iter().any(|ext| lower.ends_with(ext)) {
+        return true;
+    }
+    if lower == ".oracle_jre_usage" || lower.ends_with(".timestamp") {
+        return full_path
+            .unwrap_or(file_name)
+            .to_ascii_lowercase()
+            .contains(".oracle_jre_usage");
+    }
+    false
+}
+
+fn join_parent_dir(parent_dir: Option<String>, file_name: &str) -> Option<String> {
+    parent_dir.map(|dir| {
+        if dir.ends_with('\\') {
+            format!("{dir}{file_name}")
+        } else {
+            format!("{dir}\\{file_name}")
+        }
+    })
+}
+
+pub fn is_usn_noise_path(file_name: &str, full_path: Option<&str>) -> bool {
+    let lower_name = file_name.to_ascii_lowercase();
+
+    if lower_name.starts_with("conhost.exe-") && lower_name.ends_with(".pf") {
+        return true;
+    }
+
+    if lower_name.starts_with("skyrise-") && lower_name.ends_with(".pf") {
+        return true;
+    }
+
+    if let Some(raw_path) = full_path {
+        let norm = raw_path
+            .strip_prefix(r"\\?\")
+            .unwrap_or(raw_path)
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+
+        if let Some(after_pf) = strip_windows_subpath(&norm, r"\windows\prefetch\")
+            && after_pf.starts_with("skyrise-")
+        {
+            return true;
+        }
+
+        if let Some(after_temp) = strip_windows_subpath(&norm, r"\windows\temp\")
+            && let Some((first_seg, rest)) = after_temp.split_once('\\')
+            && is_uuid_segment(first_seg)
+            && rest.ends_with(".exe")
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn strip_windows_subpath<'a>(norm_lower: &'a str, marker: &str) -> Option<&'a str> {
+    let bytes = norm_lower.as_bytes();
+    let without_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &norm_lower[2..]
+    } else {
+        norm_lower
+    };
+    without_drive.strip_prefix(marker)
+}
+
+fn is_uuid_segment(seg: &str) -> bool {
+    let trimmed = seg
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or(seg);
+    let b = trimmed.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (idx, &ch) in b.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn collect_recent_usn_events(
@@ -86,8 +390,7 @@ pub fn collect_recent_usn_events(
         }
     }
 
-    let mut events = deduplicate_usn_events(events);
-    events.truncate(MAX_USN_EVENTS);
+    let events = finalize_usn_events(events);
 
     let status = if any_ok {
         CollectorStatus::Ok
@@ -151,6 +454,7 @@ fn read_volume_tail(
     let mut current_usn = journal.FirstUsn;
     let mut read_buf = vec![0u8; USN_READ_BUF_SIZE];
     let mut parent_cache: HashMap<u64, Option<String>> = HashMap::new();
+    let mut processor = VolumeUsnProcessor::new(volume.clone(), cutoff);
 
     while Instant::now() < deadline && current_usn < journal.NextUsn {
         let mut req = READ_USN_JOURNAL_DATA_V0 {
@@ -195,65 +499,52 @@ fn read_volume_tail(
         }
         current_usn = next_usn;
 
+        let mut resolve_parent = |parent_frn: u64| {
+            parent_cache
+                .entry(parent_frn)
+                .or_insert_with(|| resolve_parent_dir(handle, parent_frn))
+                .clone()
+        };
+
         for rec in parse_usn_record_v2_buffer(&slice[8..]) {
-            if rec.timestamp_utc < cutoff || (rec.reason & WATCHED_REASONS) == 0 {
-                continue;
-            }
-            let lower = rec.file_name.to_ascii_lowercase();
-            let watched_ext = WATCHED_EXTS.iter().any(|ext| lower.ends_with(ext));
-            let maybe_jre_usage =
-                lower == ".oracle_jre_usage" || lower.ends_with(".timestamp");
-            if !watched_ext && !maybe_jre_usage {
-                continue;
-            }
-
-            let parent_dir = parent_cache
-                .entry(rec.parent_frn)
-                .or_insert_with(|| resolve_parent_dir(handle, rec.parent_frn))
-                .clone();
-
-            let full_path = parent_dir.map(|dir| {
-                if dir.ends_with('\\') {
-                    format!("{dir}{}", rec.file_name)
-                } else {
-                    format!("{dir}\\{}", rec.file_name)
-                }
-            });
-
-            if !watched_ext {
-                let in_jre_usage = full_path
-                    .as_deref()
-                    .unwrap_or(&rec.file_name)
-                    .to_ascii_lowercase()
-                    .contains(".oracle_jre_usage");
-                if !in_jre_usage {
-                    continue;
-                }
-            }
-
-            let check_path = full_path.as_deref().unwrap_or(&rec.file_name);
-            if privacy::is_forbidden_path(Path::new(check_path)) {
-                continue;
-            }
-
-            out.push(UsnRecentEvent {
-                timestamp_utc: rec.timestamp_utc,
-                volume: volume.clone(),
-                file_name: rec.file_name,
-                full_path,
-                reasons: reason_names(rec.reason),
-            });
+            processor.push_record(rec, &mut resolve_parent);
         }
     }
 
+    let mut resolve_parent = |parent_frn: u64| {
+        parent_cache
+            .entry(parent_frn)
+            .or_insert_with(|| resolve_parent_dir(handle, parent_frn))
+            .clone()
+    };
+    out.extend(processor.finish(&mut resolve_parent));
+
     Ok(())
+}
+
+pub fn finalize_usn_events(events: Vec<UsnRecentEvent>) -> Vec<UsnRecentEvent> {
+    let filtered: Vec<UsnRecentEvent> = events
+        .into_iter()
+        .filter(|ev| {
+            if ev.old_path.is_some() && ev.new_path.is_some() {
+                true
+            } else {
+                !is_usn_noise_path(&ev.file_name, ev.full_path.as_deref())
+            }
+        })
+        .collect();
+    let mut deduped = deduplicate_usn_events(filtered);
+    deduped.truncate(MAX_USN_EVENTS);
+    deduped
 }
 
 pub fn deduplicate_usn_events(mut events: Vec<UsnRecentEvent>) -> Vec<UsnRecentEvent> {
     events.sort_by_key(|e| e.timestamp_utc);
 
     let window = chrono::Duration::seconds(1);
-    let mut last_seen: HashMap<(String, String, Vec<String>), DateTime<Utc>> = HashMap::new();
+    #[allow(clippy::type_complexity)]
+    let mut last_seen: HashMap<(String, String, String, String, Vec<String>), DateTime<Utc>> =
+        HashMap::new();
     let mut deduped = Vec::with_capacity(events.len());
 
     for ev in events {
@@ -262,7 +553,15 @@ pub fn deduplicate_usn_events(mut events: Vec<UsnRecentEvent>) -> Vec<UsnRecentE
             .as_deref()
             .unwrap_or(&ev.file_name)
             .to_ascii_lowercase();
-        let key = (ev.volume.to_ascii_lowercase(), path_key, ev.reasons.clone());
+        let old_key = ev.old_path.as_deref().unwrap_or("").to_ascii_lowercase();
+        let new_key = ev.new_path.as_deref().unwrap_or("").to_ascii_lowercase();
+        let key = (
+            ev.volume.to_ascii_lowercase(),
+            path_key,
+            old_key,
+            new_key,
+            ev.reasons.clone(),
+        );
 
         if let Some(&prev_ts) = last_seen.get(&key)
             && (ev.timestamp_utc - prev_ts) <= window
@@ -347,6 +646,7 @@ pub fn parse_usn_record_v2_buffer(buf: &[u8]) -> Vec<ParsedUsnRecord> {
             continue;
         }
 
+        let file_frn = u64::from_le_bytes(rec[8..16].try_into().unwrap());
         let parent_frn = u64::from_le_bytes(rec[16..24].try_into().unwrap());
         let ts_raw = i64::from_le_bytes(rec[32..40].try_into().unwrap());
         let reason = u32::from_le_bytes(rec[40..44].try_into().unwrap());
@@ -374,6 +674,7 @@ pub fn parse_usn_record_v2_buffer(buf: &[u8]) -> Vec<ParsedUsnRecord> {
         let file_name = String::from_utf16_lossy(&units);
 
         out.push(ParsedUsnRecord {
+            file_frn,
             parent_frn,
             timestamp_utc,
             reason,
@@ -419,7 +720,13 @@ mod tests {
     use super::*;
     use crate::platform::windows::WINDOWS_TO_UNIX_EPOCH_TICKS;
 
-    fn build_usn_v2_record(parent_frn: u64, unix_secs: u64, reason: u32, name: &str) -> Vec<u8> {
+    fn build_usn_v2_record(
+        file_frn: u64,
+        parent_frn: u64,
+        unix_secs: u64,
+        reason: u32,
+        name: &str,
+    ) -> Vec<u8> {
         let name_u16: Vec<u16> = name.encode_utf16().collect();
         let name_bytes_len = name_u16.len() * 2;
         let raw_len = 60 + name_bytes_len;
@@ -428,6 +735,7 @@ mod tests {
         let mut rec = vec![0u8; aligned_len];
         rec[0..4].copy_from_slice(&(aligned_len as u32).to_le_bytes());
         rec[4..6].copy_from_slice(&2u16.to_le_bytes());
+        rec[8..16].copy_from_slice(&file_frn.to_le_bytes());
         rec[16..24].copy_from_slice(&parent_frn.to_le_bytes());
         let ticks = WINDOWS_TO_UNIX_EPOCH_TICKS + unix_secs * 10_000_000;
         rec[32..40].copy_from_slice(&(ticks as i64).to_le_bytes());
@@ -444,12 +752,14 @@ mod tests {
     fn parses_usn_v2_records_and_stops_on_corrupt_length() {
         let mut buf = Vec::new();
         buf.extend(build_usn_v2_record(
+            1001,
             42,
             1_765_627_200,
             USN_REASON_FILE_CREATE,
             "injector.dll",
         ));
         buf.extend(build_usn_v2_record(
+            1002,
             42,
             1_765_627_260,
             USN_REASON_FILE_DELETE,
@@ -461,8 +771,10 @@ mod tests {
 
         let parsed = parse_usn_record_v2_buffer(&buf);
         assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].file_frn, 1001);
         assert_eq!(parsed[0].file_name, "injector.dll");
         assert_eq!(parsed[0].reason, USN_REASON_FILE_CREATE);
+        assert_eq!(parsed[1].file_frn, 1002);
         assert_eq!(parsed[1].file_name, "cheat.jar");
         assert_eq!(parsed[1].reason, USN_REASON_FILE_DELETE);
         assert_eq!(parsed[1].parent_frn, 42);
@@ -477,6 +789,9 @@ mod tests {
             file_name: "mod.jar".to_string(),
             full_path: Some(path.to_string()),
             reasons: reasons.iter().map(|s| (*s).to_string()).collect(),
+            old_path: None,
+            new_path: None,
+            file_frn: None,
         };
 
         let raw = vec![
@@ -504,5 +819,149 @@ mod tests {
             base + chrono::Duration::milliseconds(100)
         );
         assert_eq!(deduped[2].reasons, vec!["FILE_CREATE"]);
+    }
+
+    #[test]
+    fn pairs_rename_by_frn_across_arbitrary_extensions() {
+        let base = DateTime::from_timestamp(1_765_627_200, 0).unwrap();
+        let cutoff = base - chrono::Duration::minutes(5);
+        let records = vec![
+            ParsedUsnRecord {
+                file_frn: 555,
+                parent_frn: 10,
+                timestamp_utc: base,
+                reason: USN_REASON_RENAME_OLD_NAME,
+                file_name: "cheat.dll".to_string(),
+            },
+            ParsedUsnRecord {
+                file_frn: 555,
+                parent_frn: 20,
+                timestamp_utc: base + chrono::Duration::milliseconds(15),
+                reason: USN_REASON_RENAME_NEW_NAME,
+                file_name: "cache_entry.tmp".to_string(),
+            },
+            ParsedUsnRecord {
+                file_frn: 777,
+                parent_frn: 10,
+                timestamp_utc: base + chrono::Duration::seconds(1),
+                reason: USN_REASON_RENAME_OLD_NAME,
+                file_name: "loader.jar".to_string(),
+            },
+            ParsedUsnRecord {
+                file_frn: 777,
+                parent_frn: 20,
+                timestamp_utc: base + chrono::Duration::seconds(1),
+                reason: USN_REASON_RENAME_NEW_NAME,
+                file_name: "blob_no_ext".to_string(),
+            },
+            ParsedUsnRecord {
+                file_frn: 888,
+                parent_frn: 10,
+                timestamp_utc: base + chrono::Duration::seconds(2),
+                reason: USN_REASON_RENAME_OLD_NAME,
+                file_name: "notes.txt".to_string(),
+            },
+            ParsedUsnRecord {
+                file_frn: 888,
+                parent_frn: 10,
+                timestamp_utc: base + chrono::Duration::seconds(2),
+                reason: USN_REASON_RENAME_NEW_NAME,
+                file_name: "notes.bak".to_string(),
+            },
+        ];
+
+        let events = process_usn_records("C:", cutoff, records, |parent| match parent {
+            10 => Some(r"C:\Users\Player\Downloads".to_string()),
+            20 => Some(r"C:\Users\Player\AppData\Local\Temp".to_string()),
+            _ => None,
+        });
+
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0].old_path.as_deref(),
+            Some(r"C:\Users\Player\Downloads\cheat.dll")
+        );
+        assert_eq!(
+            events[0].new_path.as_deref(),
+            Some(r"C:\Users\Player\AppData\Local\Temp\cache_entry.tmp")
+        );
+        assert_eq!(events[0].file_frn, Some(555));
+        assert_eq!(
+            events[0].reasons,
+            vec!["RENAME_OLD_NAME", "RENAME_NEW_NAME"]
+        );
+
+        assert_eq!(
+            events[1].old_path.as_deref(),
+            Some(r"C:\Users\Player\Downloads\loader.jar")
+        );
+        assert_eq!(
+            events[1].new_path.as_deref(),
+            Some(r"C:\Users\Player\AppData\Local\Temp\blob_no_ext")
+        );
+        assert_eq!(events[1].file_frn, Some(777));
+    }
+
+    #[test]
+    fn filters_av_and_scan_noise_before_event_limit() {
+        assert!(is_usn_noise_path(
+            "dismhost.exe",
+            Some(r"C:\Windows\Temp\550e8400-e29b-41d4-a716-446655440000\dismhost.exe")
+        ));
+        assert!(is_usn_noise_path(
+            "SKYRISE-SPRAWDZANIE.EXE-1A2B3C4D.pf",
+            Some(r"C:\Windows\Prefetch\SKYRISE-SPRAWDZANIE.EXE-1A2B3C4D.pf")
+        ));
+        assert!(is_usn_noise_path(
+            "CONHOST.EXE-99887766.pf",
+            Some(r"C:\Windows\Prefetch\CONHOST.EXE-99887766.pf")
+        ));
+        assert!(!is_usn_noise_path(
+            "cheat.exe",
+            Some(r"C:\Windows\Temp\cheat.exe")
+        ));
+        assert!(!is_usn_noise_path(
+            "cheat.exe",
+            Some(
+                r"C:\Users\Player\AppData\Local\Temp\550e8400-e29b-41d4-a716-446655440000\cheat.exe"
+            )
+        ));
+
+        let base = DateTime::from_timestamp(1_765_627_200, 0).unwrap();
+        let cutoff = base - chrono::Duration::minutes(5);
+        let mut records = Vec::new();
+        for i in 0..320u64 {
+            records.push(ParsedUsnRecord {
+                file_frn: 10_000 + i,
+                parent_frn: 1,
+                timestamp_utc: base + chrono::Duration::seconds(i as i64),
+                reason: USN_REASON_FILE_CREATE,
+                file_name: format!("helper_{i}.exe"),
+            });
+        }
+        for i in 0..260u64 {
+            records.push(ParsedUsnRecord {
+                file_frn: 20_000 + i,
+                parent_frn: 2,
+                timestamp_utc: base + chrono::Duration::seconds(1000 + i as i64),
+                reason: USN_REASON_FILE_CREATE,
+                file_name: format!("real_mod_{i}.jar"),
+            });
+        }
+
+        let raw_events = process_usn_records("C:", cutoff, records, |parent| match parent {
+            1 => Some(r"C:\Windows\Temp\550e8400-e29b-41d4-a716-446655440000".to_string()),
+            2 => Some(r"C:\Users\Player\mods".to_string()),
+            _ => None,
+        });
+        let final_events = finalize_usn_events(raw_events);
+
+        assert_eq!(final_events.len(), 260);
+        assert!(final_events.len() >= 250);
+        assert!(
+            final_events
+                .iter()
+                .all(|e| e.file_name.starts_with("real_mod_"))
+        );
     }
 }

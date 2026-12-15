@@ -1,6 +1,7 @@
 pub mod api;
 pub mod cli;
 pub mod collector;
+pub mod gui;
 pub mod platform;
 pub mod privacy;
 pub mod schema;
@@ -37,6 +38,10 @@ pub enum AppError {
 
 pub async fn run_cli() -> (Result<(), AppError>, bool) {
     let cli = Cli::parse();
+    run_cli_with_args(cli).await
+}
+
+pub async fn run_cli_with_args(cli: Cli) -> (Result<(), AppError>, bool) {
     let interactive = cli.is_interactive();
     let res = run_with_cli(cli).await;
     (res, interactive)
@@ -142,6 +147,32 @@ pub async fn collect_report(
     session_id: Option<String>,
     challenge_nonce: Option<String>,
 ) -> TriageReport {
+    collect_report_with_progress(
+        target_domain,
+        dry_run,
+        enable_jcmd,
+        session_id,
+        challenge_nonce,
+        |step, total, stage| {
+            println!("[{step}/{total}] {stage}");
+        },
+    )
+    .await
+}
+
+pub async fn collect_report_with_progress<F>(
+    target_domain: Option<String>,
+    dry_run: bool,
+    enable_jcmd: bool,
+    session_id: Option<String>,
+    challenge_nonce: Option<String>,
+    mut on_progress: F,
+) -> TriageReport
+where
+    F: FnMut(u8, u8, &str),
+{
+    const COLLECT_STEPS: u8 = 7;
+
     let started = Utc::now();
     let mut diagnostics = Vec::new();
     let mut net = NetworkSection {
@@ -149,7 +180,11 @@ pub async fn collect_report(
         ..NetworkSection::default()
     };
 
-    println!("[1/7] Szukanie procesów Java, uchwytów, DLL i migawka TCP (t0)...");
+    on_progress(
+        1,
+        COLLECT_STEPS,
+        "Szukanie procesów Java, uchwytów, DLL i migawka TCP (t0)...",
+    );
     let t_proc = Instant::now();
     let raw_java = match platform::enumerate_java_processes() {
         Ok(list) => {
@@ -197,7 +232,11 @@ pub async fn collect_report(
         }
     }
 
-    println!("[2/7] Sprawdzanie DNS, hosts i interfejsów sieciowych...");
+    on_progress(
+        2,
+        COLLECT_STEPS,
+        "Sprawdzanie DNS, hosts i interfejsów sieciowych...",
+    );
     let mut known_target_ips = HashSet::new();
     if let Some(ref domain) = target_domain {
         let t_dns = Instant::now();
@@ -277,7 +316,11 @@ pub async fn collect_report(
         }
     }
 
-    println!("[3/7] Inspekcja instancji JVM, modów i paczek...");
+    on_progress(
+        3,
+        COLLECT_STEPS,
+        "Inspekcja instancji JVM, modów i paczek...",
+    );
     let t_jvm = Instant::now();
     let mut jvm_instances = Vec::with_capacity(raw_java.len());
     for proc in raw_java {
@@ -301,7 +344,7 @@ pub async fn collect_report(
         detail: None,
     });
 
-    println!("[4/7] Zbieranie dzisiejszej historii logów...");
+    on_progress(4, COLLECT_STEPS, "Zbieranie dzisiejszej historii logów...");
     let active_game_dirs: Vec<PathBuf> = jvm_instances
         .iter()
         .filter_map(|j| j.game_dir.as_deref().map(PathBuf::from))
@@ -315,7 +358,11 @@ pub async fn collect_report(
         detail: None,
     });
 
-    println!("[5/7] Artefakty systemowe...");
+    on_progress(
+        5,
+        COLLECT_STEPS,
+        "Sprawdzanie artefaktów systemowych i dziennika USN...",
+    );
     let java_meta: HashMap<u32, (Option<String>, Option<chrono::DateTime<Utc>>)> = jvm_instances
         .iter()
         .map(|j| (j.pid, (j.exe_path.clone(), j.start_time_utc)))
@@ -328,7 +375,7 @@ pub async fn collect_report(
         &mut diagnostics,
     );
 
-    println!("[6/7] Inspekcja JVM przez jcmd...");
+    on_progress(6, COLLECT_STEPS, "Inspekcja JVM przez jcmd...");
     let t_jcmd = Instant::now();
     for instance in &mut jvm_instances {
         jvm::run_jcmd_for_instance(instance, enable_jcmd).await;
@@ -340,7 +387,11 @@ pub async fn collect_report(
         detail: None,
     });
 
-    println!("[7/7] Migawka TCP (t1) i weryfikacja ciągłości połączeń...");
+    on_progress(
+        7,
+        COLLECT_STEPS,
+        "Migawka TCP (t1) i weryfikacja ciągłości połączeń...",
+    );
     let t_tcp1 = Instant::now();
     match platform::snapshot_tcp_connections(Some(&java_pids)) {
         Ok(conns) => {

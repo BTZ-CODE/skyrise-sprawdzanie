@@ -326,7 +326,30 @@ pub struct JcmdReport {
     pub error_detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vm_cmdline_redacted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_flags_redacted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_flags_status: Option<JcmdStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_print: Option<JcmdThreadPrintResult>,
     pub filtered_packages: Vec<PackageHistogramEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JcmdThreadPrintResult {
+    pub status: JcmdStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<String>,
+    #[serde(default)]
+    pub jdwp_threads: Vec<JdwpThreadHit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JdwpThreadHit {
+    pub thread_name: String,
+    pub matched_pattern: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_state: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,6 +440,54 @@ pub struct WindowsArtifacts {
     pub service_strings: Option<ServiceStringsInfo>,
     #[serde(default)]
     pub usb_events: Vec<WindowsEventEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub java_env_injection: Option<JavaEnvInjectionInfo>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JavaEnvVars {
+    #[serde(
+        rename = "JAVA_TOOL_OPTIONS",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub java_tool_options: Option<String>,
+    #[serde(
+        rename = "_JAVA_OPTIONS",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub underscore_java_options: Option<String>,
+    #[serde(
+        rename = "JDK_JAVA_OPTIONS",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub jdk_java_options: Option<String>,
+}
+
+impl JavaEnvVars {
+    pub fn is_empty(&self) -> bool {
+        self.java_tool_options.is_none()
+            && self.underscore_java_options.is_none()
+            && self.jdk_java_options.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessJavaEnv {
+    pub pid: u32,
+    pub vars: JavaEnvVars,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JavaEnvInjectionInfo {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub process_envs: Vec<ProcessJavaEnv>,
+    #[serde(default, skip_serializing_if = "JavaEnvVars::is_empty")]
+    pub hkcu_environment: JavaEnvVars,
+    #[serde(default, skip_serializing_if = "JavaEnvVars::is_empty")]
+    pub hklm_environment: JavaEnvVars,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -477,6 +548,10 @@ pub struct ForeignProcessHandle {
 pub struct LoadedDllInfo {
     pub module_name: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_mapped_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peb_kernel_mismatch: Option<bool>,
     pub pids: Vec<u32>,
     pub signature_status: SignatureStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -494,6 +569,8 @@ pub enum SignatureStatus {
     SignedCatalog,
     Unsigned,
     InvalidSignature,
+    TamperedPath,
+    MissingOnDisk,
     Error,
 }
 
@@ -615,6 +692,12 @@ pub struct UsnRecentEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_path: Option<String>,
     pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_frn: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -652,6 +735,10 @@ pub struct LinuxProcessArtifact {
     pub ld_preload_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ld_library_path_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub java_env_vars: Option<JavaEnvVars>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jdwp_maps: Vec<String>,
     pub flagged_fds: Vec<LinuxFdEntry>,
     pub unusual_maps: Vec<String>,
     pub foreign_mem_openers: Vec<LinuxForeignMemOpener>,
@@ -711,5 +798,45 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["schema_version"], "1.0");
         assert_eq!(parsed["dry_run"], true);
+    }
+
+    #[test]
+    fn new_fields_are_optional_and_signature_states_serialize_as_snake_case() {
+        let old_jcmd = r#"{"status":"ok","filtered_packages":[]}"#;
+        let parsed_jcmd: JcmdReport = serde_json::from_str(old_jcmd).unwrap();
+        assert!(parsed_jcmd.vm_flags_redacted.is_none());
+        assert!(parsed_jcmd.vm_flags_status.is_none());
+        assert!(parsed_jcmd.thread_print.is_none());
+        let reserialized = serde_json::to_value(&parsed_jcmd).unwrap();
+        assert!(reserialized.get("vm_flags_redacted").is_none());
+        assert!(reserialized.get("thread_print").is_none());
+
+        let old_dll = r#"{"module_name":"a.dll","path":"C:\\a.dll","pids":[1],"signature_status":"unsigned"}"#;
+        let parsed_dll: LoadedDllInfo = serde_json::from_str(old_dll).unwrap();
+        assert!(parsed_dll.kernel_mapped_path.is_none());
+        assert!(parsed_dll.peb_kernel_mismatch.is_none());
+
+        let old_usn = r#"{"timestamp_utc":"2026-12-14T12:00:00Z","volume":"C:","file_name":"a.jar","reasons":["FILE_CREATE"]}"#;
+        let parsed_usn: UsnRecentEvent = serde_json::from_str(old_usn).unwrap();
+        assert!(parsed_usn.old_path.is_none());
+        assert!(parsed_usn.new_path.is_none());
+        assert!(parsed_usn.file_frn.is_none());
+
+        assert_eq!(
+            serde_json::to_string(&SignatureStatus::TamperedPath).unwrap(),
+            "\"tampered_path\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SignatureStatus::MissingOnDisk).unwrap(),
+            "\"missing_on_disk\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SignatureStatus::InvalidSignature).unwrap(),
+            "\"invalid_signature\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SignatureStatus::Unsigned).unwrap(),
+            "\"unsigned\""
+        );
     }
 }

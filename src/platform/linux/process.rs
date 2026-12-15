@@ -7,6 +7,7 @@ use chrono::Duration;
 use crate::collector::jvm::RawJavaProcess;
 use crate::platform::linux::boot_time_utc;
 use crate::privacy;
+use crate::schema::JavaEnvVars;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcStatInfo {
@@ -119,6 +120,12 @@ pub fn read_ld_env_vars(pid: u32) -> (Option<String>, Option<String>) {
     parse_environ_ld_vars(&bytes)
 }
 
+pub fn read_java_env_vars(pid: u32) -> Option<JavaEnvVars> {
+    let bytes = fs::read(Path::new("/proc").join(pid.to_string()).join("environ")).ok()?;
+    let vars = parse_environ_java_vars(&bytes);
+    (!vars.is_empty()).then_some(vars)
+}
+
 pub fn parse_cmdline_bytes(raw: &[u8]) -> Option<String> {
     if raw.is_empty() {
         return None;
@@ -188,6 +195,31 @@ pub fn parse_environ_ld_vars(raw: &[u8]) -> (Option<String>, Option<String>) {
     (ld_preload, ld_library_path)
 }
 
+pub fn parse_environ_java_vars(raw: &[u8]) -> JavaEnvVars {
+    let mut vars = JavaEnvVars::default();
+
+    for chunk in raw.split(|&b| b == 0) {
+        if let Some(val) = chunk.strip_prefix(b"JAVA_TOOL_OPTIONS=") {
+            let s = String::from_utf8_lossy(val);
+            if !s.is_empty() {
+                vars.java_tool_options = Some(privacy::redact_command_line(&s));
+            }
+        } else if let Some(val) = chunk.strip_prefix(b"_JAVA_OPTIONS=") {
+            let s = String::from_utf8_lossy(val);
+            if !s.is_empty() {
+                vars.underscore_java_options = Some(privacy::redact_command_line(&s));
+            }
+        } else if let Some(val) = chunk.strip_prefix(b"JDK_JAVA_OPTIONS=") {
+            let s = String::from_utf8_lossy(val);
+            if !s.is_empty() {
+                vars.jdk_java_options = Some(privacy::redact_command_line(&s));
+            }
+        }
+    }
+
+    vars
+}
+
 pub fn exe_path_for_pid(pid: u32) -> Option<PathBuf> {
     fs::read_link(Path::new("/proc").join(pid.to_string()).join("exe")).ok()
 }
@@ -252,5 +284,27 @@ mod tests {
         let (preload, lib_path) = parse_environ_ld_vars(env);
         assert_eq!(preload.as_deref(), Some("/tmp/hook.so"));
         assert_eq!(lib_path.as_deref(), Some("/opt/natives"));
+    }
+
+    #[test]
+    fn parses_only_java_injection_env_vars_from_linux_environ() {
+        let env = b"HOME=/home/user\0AWS_SECRET_ACCESS_KEY=supersecret\0JAVA_TOOL_OPTIONS=-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=5005\0_JAVA_OPTIONS=-javaagent:/tmp/agent.jar -Dhttps.proxyPassword=secretpass\0JDK_JAVA_OPTIONS=-XX:+EnableDynamicAgentLoading\0DISCORD_TOKEN=abc\0";
+        let vars = parse_environ_java_vars(env);
+        assert_eq!(
+            vars.java_tool_options.as_deref(),
+            Some("-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=5005")
+        );
+        assert_eq!(
+            vars.underscore_java_options.as_deref(),
+            Some("-javaagent:/tmp/agent.jar -Dhttps.proxyPassword=[REDACTED]")
+        );
+        assert_eq!(
+            vars.jdk_java_options.as_deref(),
+            Some("-XX:+EnableDynamicAgentLoading")
+        );
+        assert!(!vars.is_empty());
+
+        let clean_env = b"HOME=/home/user\0PATH=/usr/bin\0";
+        assert!(parse_environ_java_vars(clean_env).is_empty());
     }
 }

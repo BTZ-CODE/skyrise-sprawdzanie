@@ -8,11 +8,11 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 
 use crate::collector::jvm::RawJavaProcess;
-#[cfg(windows)]
-use crate::schema::{ForeignProcessHandle, LoadedDllInfo};
 use crate::schema::{
     CollectorDiagnostic, NetworkInterfaceEntry, OsArtifacts, PrivilegeLevel, TcpConnectionEntry,
 };
+#[cfg(windows)]
+use crate::schema::{ForeignProcessHandle, LoadedDllInfo};
 
 #[derive(Debug, Default)]
 pub struct PreJcmdSnapshot {
@@ -347,13 +347,27 @@ pub fn collect_os_artifacts(
 
         let t = Instant::now();
         let dns_snap = windows::dns::read_dns_cache();
-        let domain_count = dns_snap.domains.len();
         win.dns_cache = dns_snap.domains;
         diagnostics.push(CollectorDiagnostic {
             module: "windows.dns_cache".to_string(),
+            status: dns_snap.status,
+            duration_ms: t.elapsed().as_millis() as u64,
+            detail: Some(dns_snap.detail),
+        });
+
+        let t = Instant::now();
+        let java_env = windows::java_env::collect_java_env_injection(java_pids);
+        let proc_hits = java_env.process_envs.len();
+        let hkcu_hit = usize::from(!java_env.hkcu_environment.is_empty());
+        let hklm_hit = usize::from(!java_env.hklm_environment.is_empty());
+        win.java_env_injection = Some(java_env);
+        diagnostics.push(CollectorDiagnostic {
+            module: "windows.java_env_injection".to_string(),
             status: CollectorStatus::Ok,
             duration_ms: t.elapsed().as_millis() as u64,
-            detail: Some(format!("domeny: {domain_count}")),
+            detail: Some(format!(
+                "procesy: {proc_hits}, hkcu: {hkcu_hit}, hklm: {hklm_hit}"
+            )),
         });
 
         let t = Instant::now();

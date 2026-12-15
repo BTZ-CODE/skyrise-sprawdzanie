@@ -398,11 +398,7 @@ fn extract_dps_from_str(s: &str, max_entries: usize, out: &mut BTreeSet<String>)
     }
 }
 
-pub fn extract_pcasvc_paths_from_bytes(
-    buf: &[u8],
-    max_entries: usize,
-    out: &mut BTreeSet<String>,
-) {
+pub fn extract_pcasvc_paths_from_bytes(buf: &[u8], max_entries: usize, out: &mut BTreeSet<String>) {
     for_each_ascii_run(buf, |run| {
         if out.len() >= max_entries {
             return;

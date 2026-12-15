@@ -173,15 +173,11 @@ pub fn inspect_jar_from_file_with_mode(
                     }
                     let pkg = extract_package_prefix(&class_name);
                     *pkg_counts.entry(pkg).or_insert(0) += 1;
-                    if non_lib_classes.len() < MAX_CLASS_NAMES
-                        && !is_library_class(&class_name)
-                    {
+                    if non_lib_classes.len() < MAX_CLASS_NAMES && !is_library_class(&class_name) {
                         non_lib_classes.insert(class_name);
                     }
                 }
-            } else if lower.ends_with(".dll")
-                || lower.ends_with(".so")
-                || lower.ends_with(".dylib")
+            } else if lower.ends_with(".dll") || lower.ends_with(".so") || lower.ends_with(".dylib")
             {
                 info.embedded_native_libs.push(name.to_string());
             } else if lower.ends_with(".jar") && nested_jars.len() < MAX_NESTED_JARS {
@@ -264,7 +260,9 @@ pub fn inspect_jar_from_file_with_mode(
         }
     } else {
         let has_fabric = archive.index_for_name("fabric.mod.json").is_some();
-        let has_neoforge = archive.index_for_name("META-INF/neoforge.mods.toml").is_some();
+        let has_neoforge = archive
+            .index_for_name("META-INF/neoforge.mods.toml")
+            .is_some();
         let has_forge = archive.index_for_name("META-INF/mods.toml").is_some();
         let has_quilt = archive.index_for_name("quilt.mod.json").is_some();
         let has_manifest = archive.index_for_name("META-INF/MANIFEST.MF").is_some();
@@ -462,7 +460,10 @@ pub fn hash_file_single_pass<R: Read>(reader: &mut R) -> std::io::Result<(String
     ))
 }
 
-fn read_zip_text<R: Read + Seek>(archive: &mut ZipArchive<R>, name: &str) -> Result<String, String> {
+fn read_zip_text<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+) -> Result<String, String> {
     let entry = archive
         .by_name(name)
         .map_err(|e| format!("Błąd odczytu {name}: {e}"))?;
@@ -474,7 +475,10 @@ fn read_zip_text<R: Read + Seek>(archive: &mut ZipArchive<R>, name: &str) -> Res
     Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
-fn hash_zip_entry_sha256<R: Read + Seek>(archive: &mut ZipArchive<R>, name: &str) -> Option<String> {
+fn hash_zip_entry_sha256<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+) -> Option<String> {
     let mut entry = archive.by_name(name).ok()?;
     if entry.size() > MAX_NATIVE_HASH_BYTES {
         return None;
@@ -663,7 +667,10 @@ fn collect_refmap_targets(val: &serde_json::Value, out: &mut BTreeSet<String>) {
     match val {
         serde_json::Value::String(s) => {
             let mut rest = s.as_str();
-            while let Some(pos) = rest.find("Lnet/minecraft/").or_else(|| rest.find("Lcom/mojang/")) {
+            while let Some(pos) = rest
+                .find("Lnet/minecraft/")
+                .or_else(|| rest.find("Lcom/mojang/"))
+            {
                 let tail = &rest[pos + 1..];
                 let Some(semi) = tail.find(';') else {
                     break;
@@ -1021,10 +1028,21 @@ mod tests {
 
         let ji = info.jar_info.unwrap();
         assert!(ji.mod_meta_raw.as_deref().unwrap().contains("samplemod"));
-        assert!(ji.manifest_raw.as_deref().unwrap().contains("Manifest-Version"));
+        assert!(
+            ji.manifest_raw
+                .as_deref()
+                .unwrap()
+                .contains("Manifest-Version")
+        );
         assert_eq!(ji.mixin_configs, vec!["samplemod.mixins.json"]);
-        assert!(ji.mixin_targets.contains(&"pl.demo.mixin.ClientMixin".to_string()));
-        assert!(ji.mixin_targets.contains(&"net.minecraft.class_310".to_string()));
+        assert!(
+            ji.mixin_targets
+                .contains(&"pl.demo.mixin.ClientMixin".to_string())
+        );
+        assert!(
+            ji.mixin_targets
+                .contains(&"net.minecraft.class_310".to_string())
+        );
         assert_eq!(ji.class_count, 4);
         assert!((ji.obfuscated_ratio - 0.5).abs() < 0.01);
         assert_eq!(ji.nested_jars, vec!["META-INF/jars/nested-lib.jar"]);

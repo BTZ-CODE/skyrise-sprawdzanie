@@ -325,10 +325,7 @@ mod tests {
     #[test]
     fn redacts_powershell_secrets_and_tokens() {
         let cases = [
-            (
-                r#"$env:API_TOKEN = "secret_tok_999""#,
-                "secret_tok_999",
-            ),
+            (r#"$env:API_TOKEN = "secret_tok_999""#, "secret_tok_999"),
             (
                 r#"Invoke-RestMethod -Headers @{Authorization="Bearer abcdef1234567890"}"#,
                 "abcdef1234567890",
@@ -341,10 +338,7 @@ mod tests {
                 r#"git clone https://user:ghp_1234567890abcdef1234@github.com/org/repo.git"#,
                 "ghp_1234567890abcdef1234",
             ),
-            (
-                r#"ssh-tool -Password mypass123 host"#,
-                "mypass123",
-            ),
+            (r#"ssh-tool -Password mypass123 host"#, "mypass123"),
         ];
 
         for (raw, secret) in cases {

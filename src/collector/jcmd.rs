@@ -7,12 +7,20 @@ use std::time::Duration;
 use tokio::process::Command;
 
 use crate::privacy;
-use crate::schema::{JcmdReport, JcmdStatus, PackageHistogramEntry};
+use crate::schema::{
+    JcmdReport, JcmdStatus, JcmdThreadPrintResult, JdwpThreadHit, PackageHistogramEntry,
+};
 
 const JCMD_CMD_TIMEOUT: Duration = Duration::from_secs(6);
-const JCMD_TOTAL_TIMEOUT: Duration = Duration::from_secs(12);
+const JCMD_TOTAL_TIMEOUT: Duration = Duration::from_secs(18);
 const MAX_FILTERED_PACKAGES: usize = 250;
 const MAX_SAMPLE_CLASSES_PER_PACKAGE: usize = 30;
+
+const JDWP_THREAD_PATTERNS: &[&str] = &[
+    "JDWP Transport Listener",
+    "JDWP Event Helper Thread",
+    "JDWP Command Reader",
+];
 
 const CORE_PREFIXES: &[&str] = &[
     "java.",
@@ -171,6 +179,9 @@ pub async fn inspect_jvm_with_jcmd(pid: u32, java_exe: Option<&Path>) -> JcmdRep
             status: JcmdStatus::Timeout,
             error_detail: Some("Przekroczono limit czasu jcmd".to_string()),
             vm_cmdline_redacted: None,
+            vm_flags_redacted: None,
+            vm_flags_status: None,
+            thread_print: None,
             filtered_packages: Vec::new(),
         },
     }
@@ -182,6 +193,9 @@ async fn inspect_jvm_with_jcmd_inner(pid: u32, java_exe: Option<&Path>) -> JcmdR
             status: JcmdStatus::JcmdUnavailableJre,
             error_detail: None,
             vm_cmdline_redacted: None,
+            vm_flags_redacted: None,
+            vm_flags_status: None,
+            thread_print: None,
             filtered_packages: Vec::new(),
         };
     };
@@ -195,6 +209,9 @@ async fn inspect_jvm_with_jcmd_inner(pid: u32, java_exe: Option<&Path>) -> JcmdR
                 status: JcmdStatus::AttachDenied,
                 error_detail: Some(msg),
                 vm_cmdline_redacted: None,
+                vm_flags_redacted: None,
+                vm_flags_status: None,
+                thread_print: None,
                 filtered_packages: Vec::new(),
             };
         }
@@ -203,6 +220,9 @@ async fn inspect_jvm_with_jcmd_inner(pid: u32, java_exe: Option<&Path>) -> JcmdR
                 status: JcmdStatus::Timeout,
                 error_detail: Some("Timeout wywołania jcmd VM.command_line".to_string()),
                 vm_cmdline_redacted: None,
+                vm_flags_redacted: None,
+                vm_flags_status: None,
+                thread_print: None,
                 filtered_packages: Vec::new(),
             };
         }
@@ -211,9 +231,66 @@ async fn inspect_jvm_with_jcmd_inner(pid: u32, java_exe: Option<&Path>) -> JcmdR
                 status: JcmdStatus::Error,
                 error_detail: Some(msg),
                 vm_cmdline_redacted: None,
+                vm_flags_redacted: None,
+                vm_flags_status: None,
+                thread_print: None,
                 filtered_packages: Vec::new(),
             };
         }
+    };
+
+    let (vm_flags_redacted, vm_flags_status) =
+        match run_jcmd(&jcmd_path, &[&pid_str, "VM.flags"]).await {
+            Ok(out) => (
+                Some(privacy::redact_command_line(out.trim())),
+                Some(JcmdStatus::Ok),
+            ),
+            Err(JcmdExecError::AttachDenied(msg)) => {
+                return JcmdReport {
+                    status: JcmdStatus::AttachDenied,
+                    error_detail: Some(msg),
+                    vm_cmdline_redacted: vm_cmdline,
+                    vm_flags_redacted: None,
+                    vm_flags_status: Some(JcmdStatus::AttachDenied),
+                    thread_print: None,
+                    filtered_packages: Vec::new(),
+                };
+            }
+            Err(JcmdExecError::Timeout) => (None, Some(JcmdStatus::Timeout)),
+            Err(JcmdExecError::Other(_)) => (None, Some(JcmdStatus::Error)),
+        };
+
+    let thread_print = match run_jcmd(&jcmd_path, &[&pid_str, "Thread.print"]).await {
+        Ok(out) => Some(JcmdThreadPrintResult {
+            status: JcmdStatus::Ok,
+            error_detail: None,
+            jdwp_threads: parse_thread_print_jdwp(&out),
+        }),
+        Err(JcmdExecError::AttachDenied(msg)) => {
+            return JcmdReport {
+                status: JcmdStatus::AttachDenied,
+                error_detail: Some(msg.clone()),
+                vm_cmdline_redacted: vm_cmdline,
+                vm_flags_redacted,
+                vm_flags_status,
+                thread_print: Some(JcmdThreadPrintResult {
+                    status: JcmdStatus::AttachDenied,
+                    error_detail: Some(msg),
+                    jdwp_threads: Vec::new(),
+                }),
+                filtered_packages: Vec::new(),
+            };
+        }
+        Err(JcmdExecError::Timeout) => Some(JcmdThreadPrintResult {
+            status: JcmdStatus::Timeout,
+            error_detail: Some("Timeout wywołania jcmd Thread.print".to_string()),
+            jdwp_threads: Vec::new(),
+        }),
+        Err(JcmdExecError::Other(msg)) => Some(JcmdThreadPrintResult {
+            status: JcmdStatus::Error,
+            error_detail: Some(msg),
+            jdwp_threads: Vec::new(),
+        }),
     };
 
     match run_jcmd(&jcmd_path, &[&pid_str, "GC.class_histogram", "-all"]).await {
@@ -221,27 +298,115 @@ async fn inspect_jvm_with_jcmd_inner(pid: u32, java_exe: Option<&Path>) -> JcmdR
             status: JcmdStatus::Ok,
             error_detail: None,
             vm_cmdline_redacted: vm_cmdline,
+            vm_flags_redacted,
+            vm_flags_status,
+            thread_print,
             filtered_packages: parse_class_histogram(&out),
         },
         Err(JcmdExecError::AttachDenied(msg)) => JcmdReport {
             status: JcmdStatus::AttachDenied,
             error_detail: Some(msg),
             vm_cmdline_redacted: vm_cmdline,
+            vm_flags_redacted,
+            vm_flags_status,
+            thread_print,
             filtered_packages: Vec::new(),
         },
         Err(JcmdExecError::Timeout) => JcmdReport {
             status: JcmdStatus::Timeout,
             error_detail: Some("Timeout wywołania jcmd GC.class_histogram".to_string()),
             vm_cmdline_redacted: vm_cmdline,
+            vm_flags_redacted,
+            vm_flags_status,
+            thread_print,
             filtered_packages: Vec::new(),
         },
         Err(JcmdExecError::Other(msg)) => JcmdReport {
             status: JcmdStatus::Error,
             error_detail: Some(msg),
             vm_cmdline_redacted: vm_cmdline,
+            vm_flags_redacted,
+            vm_flags_status,
+            thread_print,
             filtered_packages: Vec::new(),
         },
     }
+}
+
+pub fn parse_thread_print_jdwp(output: &str) -> Vec<JdwpThreadHit> {
+    let lines: Vec<&str> = output.lines().collect();
+    let mut hits = Vec::new();
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        let Some(after_quote) = trimmed.strip_prefix('"') else {
+            continue;
+        };
+        let Some(end_quote) = after_quote.find('"') else {
+            continue;
+        };
+        let thread_name = &after_quote[..end_quote];
+        let header_rest = &after_quote[end_quote + 1..];
+        if !header_rest.contains('#')
+            && !header_rest.contains("tid=")
+            && !header_rest.contains("prio=")
+        {
+            continue;
+        }
+
+        let lower_name = thread_name.to_ascii_lowercase();
+        let Some(&matched_pattern) = JDWP_THREAD_PATTERNS
+            .iter()
+            .find(|pat| lower_name.contains(&pat.to_ascii_lowercase()))
+        else {
+            continue;
+        };
+
+        let mut thread_state = None;
+        if let Some(next_line) = lines.get(idx + 1) {
+            let next_trimmed = next_line.trim();
+            if let Some(state) = next_trimmed.strip_prefix("java.lang.Thread.State:") {
+                let state = state.trim();
+                if !state.is_empty() {
+                    thread_state = Some(state.to_string());
+                }
+            }
+        }
+        if thread_state.is_none() {
+            thread_state = extract_native_thread_state(header_rest);
+        }
+
+        hits.push(JdwpThreadHit {
+            thread_name: thread_name.to_string(),
+            matched_pattern: matched_pattern.to_string(),
+            thread_state,
+        });
+    }
+
+    hits
+}
+
+fn extract_native_thread_state(header_rest: &str) -> Option<String> {
+    let trimmed = header_rest.trim();
+    let without_trailing_addr = if trimmed.ends_with(']')
+        && let Some((head, _)) = trimmed.rsplit_once('[')
+    {
+        head.trim_end()
+    } else {
+        trimmed
+    };
+    for state in [
+        "runnable",
+        "in Object.wait()",
+        "waiting on condition",
+        "waiting for monitor entry",
+        "sleeping",
+    ] {
+        if without_trailing_addr.ends_with(state) {
+            return Some(state.to_string());
+        }
+    }
+    None
 }
 
 enum JcmdExecError {
@@ -616,5 +781,54 @@ Total        166460       15716800
         );
         assert_eq!(res[0].package_name, "xyz.custom.pkg000");
         assert_eq!(res[249].package_name, "xyz.custom.pkg249");
+    }
+
+    #[test]
+    fn parses_jdwp_threads_from_thread_print_without_dumping_stack_traces() {
+        let sample = concat!(
+            "12345:\n",
+            "2026-12-14 19:22:10\n",
+            "Full thread dump OpenJDK 64-Bit Server VM (21.0.5+11-LTS mixed mode, sharing):\n\n",
+            "\"Render thread\" #1 [1234] prio=5 os_prio=0 tid=0x000001 nid=0x4d2 runnable [0x00000012]\n",
+            "   java.lang.Thread.State: RUNNABLE\n",
+            "\tat net.minecraft.client.Minecraft.run(Minecraft.java:500)\n",
+            "\tat com.example.FakeJDWP.JDWP Command Reader(Fake.java:10)\n\n",
+            "\"JDWP Transport Listener: dt_socket\" #18 [5678] daemon prio=10 os_prio=2 tid=0x000002 nid=0x162e runnable [0x00000000]\n",
+            "   java.lang.Thread.State: RUNNABLE\n\n",
+            "\"JDWP Event Helper Thread\" #19 [5679] daemon prio=10 os_prio=2 tid=0x000003 nid=0x162f runnable [0x00000000]\n",
+            "   java.lang.Thread.State: WAITING (on object monitor)\n\n",
+            "\"JDWP Command Reader\" #20 [5680] daemon prio=10 os_prio=2 tid=0x000004 nid=0x1630 runnable [0x00000000]\n\n",
+        );
+
+        let hits = parse_thread_print_jdwp(sample);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(
+            hits[0],
+            JdwpThreadHit {
+                thread_name: "JDWP Transport Listener: dt_socket".to_string(),
+                matched_pattern: "JDWP Transport Listener".to_string(),
+                thread_state: Some("RUNNABLE".to_string()),
+            }
+        );
+        assert_eq!(
+            hits[1],
+            JdwpThreadHit {
+                thread_name: "JDWP Event Helper Thread".to_string(),
+                matched_pattern: "JDWP Event Helper Thread".to_string(),
+                thread_state: Some("WAITING (on object monitor)".to_string()),
+            }
+        );
+        assert_eq!(
+            hits[2],
+            JdwpThreadHit {
+                thread_name: "JDWP Command Reader".to_string(),
+                matched_pattern: "JDWP Command Reader".to_string(),
+                thread_state: Some("runnable".to_string()),
+            }
+        );
+
+        let clean =
+            "\"main\" #1 prio=5 tid=0x01 nid=0x1 runnable\n   java.lang.Thread.State: RUNNABLE\n";
+        assert!(parse_thread_print_jdwp(clean).is_empty());
     }
 }

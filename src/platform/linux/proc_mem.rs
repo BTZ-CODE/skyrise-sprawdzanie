@@ -63,13 +63,9 @@ pub fn inspect_process_fds(
                     .and_then(|s| s.to_str())
                     .unwrap_or("deleted.jar")
                     .to_string();
-                deleted_jar_info = jars::inspect_jar_from_file(
-                    file,
-                    target.clone(),
-                    file_name,
-                    process_start_utc,
-                )
-                .ok();
+                deleted_jar_info =
+                    jars::inspect_jar_from_file(file, target.clone(), file_name, process_start_utc)
+                        .ok();
             }
         }
 
@@ -191,6 +187,41 @@ pub fn parse_unusual_maps(content: &str, jre_root: Option<&str>) -> Vec<String> 
     found.into_iter().collect()
 }
 
+pub fn parse_jdwp_maps(content: &str) -> Vec<String> {
+    let mut found = BTreeSet::new();
+
+    for line in content.lines() {
+        let mut parts = line.splitn(6, char::is_whitespace);
+        let _addr = parts.next();
+        let Some(perms) = parts.next() else {
+            continue;
+        };
+        let _offset = parts.next();
+        let _dev = parts.next();
+        let _inode = parts.next();
+        let Some(rest) = parts.next() else {
+            continue;
+        };
+        let path = rest.trim();
+        if path.is_empty() || path.starts_with('[') {
+            continue;
+        }
+
+        let clean = path.trim_end_matches(" (deleted)");
+        let lower_name = Path::new(clean)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(clean)
+            .to_ascii_lowercase();
+
+        if lower_name.contains("libjdwp.so") || lower_name.contains("libdt_socket.so") {
+            found.insert(format!("{perms} {path}"));
+        }
+    }
+
+    found.into_iter().collect()
+}
+
 pub fn find_foreign_mem_openers(
     java_pids: &HashSet<u32>,
 ) -> HashMap<u32, Vec<LinuxForeignMemOpener>> {
@@ -294,5 +325,24 @@ mod tests {
         ));
         assert!(is_fd_mapped_executable("memfd:agent", &exec_targets));
         assert!(!is_fd_mapped_executable("/dev/shm/payload", &exec_targets));
+    }
+
+    #[test]
+    fn detects_jdwp_and_dt_socket_libraries_even_inside_jre_root() {
+        let sample = concat!(
+            "7f0001000000-7f0001050000 r-xp 00000000 08:01 100 /usr/lib/libc.so.6\n",
+            "7f0002000000-7f0002050000 r-xp 00000000 08:01 101 /opt/jre21/lib/server/libjvm.so\n",
+            "7f0003000000-7f0003050000 r-xp 00000000 08:01 102 /opt/jre21/lib/libjdwp.so\n",
+            "7f0004000000-7f0004050000 r-xp 00000000 08:01 103 /opt/jre21/lib/libdt_socket.so\n",
+        );
+
+        let jdwp = parse_jdwp_maps(sample);
+        assert_eq!(
+            jdwp,
+            vec![
+                "r-xp /opt/jre21/lib/libdt_socket.so",
+                "r-xp /opt/jre21/lib/libjdwp.so",
+            ]
+        );
     }
 }

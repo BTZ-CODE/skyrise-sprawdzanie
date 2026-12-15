@@ -117,6 +117,9 @@ pub async fn run_jcmd_for_instance(instance: &mut JvmInstance, enable_jcmd: bool
             status: JcmdStatus::Disabled,
             error_detail: None,
             vm_cmdline_redacted: None,
+            vm_flags_redacted: None,
+            vm_flags_status: None,
+            thread_print: None,
             filtered_packages: Vec::new(),
         }
     } else if instance.disable_attach_flag == Some(true) {
@@ -124,6 +127,9 @@ pub async fn run_jcmd_for_instance(instance: &mut JvmInstance, enable_jcmd: bool
             status: JcmdStatus::AttachDisabledByFlag,
             error_detail: None,
             vm_cmdline_redacted: None,
+            vm_flags_redacted: None,
+            vm_flags_status: None,
+            thread_print: None,
             filtered_packages: Vec::new(),
         }
     } else {
@@ -305,13 +311,7 @@ pub fn collect_mod_jars(
         }
         if target.is_file() {
             if is_jar_file(&target) {
-                insert_candidate(
-                    &target,
-                    source,
-                    true,
-                    mods_root.as_deref(),
-                    &mut candidates,
-                );
+                insert_candidate(&target, source, true, mods_root.as_deref(), &mut candidates);
             }
         } else if target.is_dir() {
             walk_mod_dir(
@@ -387,7 +387,11 @@ pub fn collect_mod_jars(
         .collect();
 
     let mut mods: Vec<ModJarInfo> = inspected_by_key.into_values().collect();
-    mods.sort_by(|a, b| b.is_active.cmp(&a.is_active).then_with(|| a.path.cmp(&b.path)));
+    mods.sort_by(|a, b| {
+        b.is_active
+            .cmp(&a.is_active)
+            .then_with(|| a.path.cmp(&b.path))
+    });
     mods
 }
 
@@ -423,7 +427,10 @@ fn build_mod_search_plan(
     mc_version: Option<&str>,
     fabric_add_mods: &[String],
     path_sep: char,
-) -> (Vec<(PathBuf, usize, &'static str)>, Vec<(PathBuf, &'static str)>) {
+) -> (
+    Vec<(PathBuf, usize, &'static str)>,
+    Vec<(PathBuf, &'static str)>,
+) {
     let mut active = Vec::new();
     let mut inactive_roots = Vec::new();
     let has_isolated_override = ichor_local_mod_path.is_some() || fabric_mods_folder.is_some();
@@ -943,7 +950,10 @@ mod tests {
 
         assert_eq!(mods.len(), 4);
 
-        let root = mods.iter().find(|m| m.mod_id.as_deref() == Some("root_mod")).unwrap();
+        let root = mods
+            .iter()
+            .find(|m| m.mod_id.as_deref() == Some("root_mod"))
+            .unwrap();
         assert!(root.is_active);
         assert!(root.profile_subdir.is_none());
         assert!(root.jar_info.is_some());

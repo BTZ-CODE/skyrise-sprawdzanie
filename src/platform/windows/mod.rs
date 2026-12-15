@@ -2,6 +2,7 @@ pub mod artifacts;
 pub mod dns;
 pub mod extra;
 pub mod handles;
+pub mod java_env;
 pub mod memory;
 pub mod modules;
 pub mod process;

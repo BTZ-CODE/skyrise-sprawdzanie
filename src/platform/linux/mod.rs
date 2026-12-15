@@ -117,6 +117,7 @@ pub fn collect_linux_artifacts(
         let t_pid = Instant::now();
         let tracer_pid = process::read_tracer_pid(pid).unwrap_or(0);
         let (ld_preload_env, ld_library_path_env) = process::read_ld_env_vars(pid);
+        let java_env_vars = process::read_java_env_vars(pid);
 
         let (exe_opt, start_opt) = java_meta.get(&pid).cloned().unwrap_or((None, None));
         let jre_root = exe_opt
@@ -131,6 +132,10 @@ pub fn collect_linux_artifacts(
             .as_deref()
             .map(|c| proc_mem::parse_unusual_maps(c, jre_root.as_deref()))
             .unwrap_or_default();
+        let jdwp_maps = maps_content
+            .as_deref()
+            .map(proc_mem::parse_jdwp_maps)
+            .unwrap_or_default();
         let foreign_mem_openers = mem_openers_by_target.remove(&pid).unwrap_or_default();
 
         process_artifacts.push(LinuxProcessArtifact {
@@ -138,6 +143,8 @@ pub fn collect_linux_artifacts(
             tracer_pid,
             ld_preload_env,
             ld_library_path_env,
+            java_env_vars,
+            jdwp_maps,
             flagged_fds,
             unusual_maps,
             foreign_mem_openers,

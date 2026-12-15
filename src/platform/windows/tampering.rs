@@ -449,6 +449,12 @@ pub fn query_watched_services() -> Result<Vec<WindowsServiceInfo>, String> {
     Ok(out)
 }
 
+pub(crate) fn query_service_status_by_name(name: &str) -> Option<WindowsServiceInfo> {
+    let scm = unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }.ok()?;
+    let _scm_guard = ScHandleGuard(scm);
+    query_single_service(scm, name)
+}
+
 fn query_single_service(scm: SC_HANDLE, name: &str) -> Option<WindowsServiceInfo> {
     let wname = to_wide(name);
     let svc = unsafe {

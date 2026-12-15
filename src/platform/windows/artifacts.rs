@@ -5,13 +5,17 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NO_MORE_ITEMS, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_NO_MORE_ITEMS, HANDLE, HLOCAL, LocalFree,
+};
 use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
 use windows::Win32::Security::{
     GetTokenInformation, LookupAccountSidW, PSID, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
-    GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW, QueryDosDeviceW,
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW, GetFinalPathNameByHandleW,
+    GetLogicalDriveStringsW, GetVolumeInformationW, OPEN_EXISTING, QueryDosDeviceW, VOLUME_NAME_NT,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
@@ -298,7 +302,7 @@ pub fn lookup_account_sid(sid_str: &str) -> Option<String> {
     result
 }
 
-fn build_dos_device_map() -> Vec<(String, String)> {
+pub(crate) fn build_dos_device_map() -> Vec<(String, String)> {
     let mut buf = vec![0u16; 256];
     let len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
     if len == 0 {
@@ -315,16 +319,45 @@ fn build_dos_device_map() -> Vec<(String, String)> {
         let drive_str = String::from_utf16_lossy(&chunk[..2]);
         let wdrive = to_wide(&drive_str);
         let n = unsafe { QueryDosDeviceW(PCWSTR(wdrive.as_ptr()), Some(&mut target_buf)) } as usize;
-        if n > 0 {
-            let nt_dev = utf16_z(&target_buf[..n.min(target_buf.len())]);
-            if !nt_dev.is_empty() {
-                map.push((nt_dev.to_ascii_lowercase(), drive_str));
-            }
+        let nt_dev = if n > 0 {
+            let s = utf16_z(&target_buf[..n.min(target_buf.len())]);
+            (!s.is_empty()).then_some(s)
+        } else {
+            query_drive_nt_device_fallback(&drive_str)
+        };
+        if let Some(nt_dev) = nt_dev {
+            map.push((nt_dev.to_ascii_lowercase(), drive_str));
         }
     }
 
     map.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
     map
+}
+
+fn query_drive_nt_device_fallback(drive_str: &str) -> Option<String> {
+    let root = to_wide(&format!("{drive_str}\\"));
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(root.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }
+    .ok()?;
+    let _guard = OwnedHandle(handle);
+
+    let mut buf = vec![0u16; 512];
+    let len = unsafe { GetFinalPathNameByHandleW(handle, &mut buf, VOLUME_NAME_NT) } as usize;
+    if len == 0 {
+        return None;
+    }
+    let raw = String::from_utf16_lossy(&buf[..len.min(buf.len())]);
+    let trimmed = raw.trim_end_matches('\\');
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 fn build_volume_serial_map() -> HashMap<u32, String> {
@@ -569,13 +602,14 @@ pub fn collect_prefetch_entries(
             continue;
         }
 
-        let recent_or_boot = entry.mtime_utc.is_some_and(|t| {
-            t >= cutoff_48h || boot_time_utc.is_some_and(|b| t >= b)
-        });
+        let recent_or_boot = entry
+            .mtime_utc
+            .is_some_and(|t| t >= cutoff_48h || boot_time_utc.is_some_and(|b| t >= b));
         let high_priority = is_high_priority_prefetch_name(&upper_name);
         let bam_targeted = bam_prefixes.iter().any(|pref| upper_name.starts_with(pref));
 
-        let should_keep = out.len() < MAX_RECENT_ENTRIES || recent_or_boot || high_priority || bam_targeted;
+        let should_keep =
+            out.len() < MAX_RECENT_ENTRIES || recent_or_boot || high_priority || bam_targeted;
         if !should_keep {
             continue;
         }
@@ -1076,7 +1110,10 @@ mod tests {
             Some(r"D:\GAMES\TOOL.EXE")
         );
 
-        assert!(should_probe_prefetch_file(r"C:\Users\P\mods\mod.jar", false));
+        assert!(should_probe_prefetch_file(
+            r"C:\Users\P\mods\mod.jar",
+            false
+        ));
         assert!(should_probe_prefetch_file(
             r"C:\Users\P\Downloads\helper.exe",
             false
