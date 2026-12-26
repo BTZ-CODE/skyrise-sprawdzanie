@@ -203,8 +203,11 @@ fn extract_unicode_string_checked(buf: &[u8]) -> Option<String> {
     let offset = ptr - base;
     let bytes = &buf[offset..offset + byte_len];
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_ne_bytes)
         .collect();
     Some(String::from_utf16_lossy(&units))
 }

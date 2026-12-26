@@ -153,7 +153,7 @@ pub fn collect_bam_entries(
         collect_bam_values_for_sid(sid_key, &sid, &mut entries);
     }
 
-    entries.sort_by(|a, b| b.last_execution_utc.cmp(&a.last_execution_utc));
+    entries.sort_by_key(|a| std::cmp::Reverse(a.last_execution_utc));
     entries.truncate(MAX_RECENT_ENTRIES);
 
     let current_sid = current_user_sid();
@@ -330,7 +330,7 @@ pub(crate) fn build_dos_device_map() -> Vec<(String, String)> {
         }
     }
 
-    map.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    map.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
     map
 }
 
@@ -585,7 +585,7 @@ pub fn collect_prefetch_entries(
         });
     }
 
-    all_pf.sort_by(|a, b| b.mtime_utc.cmp(&a.mtime_utc));
+    all_pf.sort_by_key(|a| std::cmp::Reverse(a.mtime_utc));
 
     let bam_prefixes = collect_targeted_bam_prefixes(bam_entries, boot_time_utc);
     let cutoff_48h = Utc::now() - Duration::hours(48);
@@ -874,8 +874,11 @@ pub fn parse_scca_referenced_files(scca: &[u8]) -> Vec<String> {
     }
 
     let units: Vec<u16> = scca[str_offset..str_end]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
         .collect();
 
     let mut seen = HashSet::new();
@@ -948,7 +951,7 @@ pub fn collect_recycle_bin_entries(drives: &[DriveInfo]) -> Vec<RecycleBinEntry>
         }
     }
 
-    out.sort_by(|a, b| b.deleted_at_utc.cmp(&a.deleted_at_utc));
+    out.sort_by_key(|a| std::cmp::Reverse(a.deleted_at_utc));
     out.truncate(MAX_RECENT_ENTRIES);
     out
 }
@@ -974,8 +977,11 @@ pub fn parse_recycle_bin_i_file(data: &[u8]) -> Option<RecycleBinEntry> {
     };
 
     let units: Vec<u16> = path_bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
         .collect();
     let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
     let original_path = String::from_utf16_lossy(&units[..end]);

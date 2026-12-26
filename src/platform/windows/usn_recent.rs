@@ -729,7 +729,7 @@ pub fn deduplicate_usn_events(mut events: Vec<UsnRecentEvent>) -> Vec<UsnRecentE
         deduped.push(ev);
     }
 
-    deduped.sort_by(|a, b| b.timestamp_utc.cmp(&a.timestamp_utc));
+    deduped.sort_by_key(|a| std::cmp::Reverse(a.timestamp_utc));
     deduped
 }
 
@@ -824,8 +824,11 @@ pub fn parse_usn_record_v2_buffer(buf: &[u8]) -> Vec<ParsedUsnRecord> {
         };
 
         let units: Vec<u16> = rec[name_off..name_end]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         let file_name = String::from_utf16_lossy(&units);
 
