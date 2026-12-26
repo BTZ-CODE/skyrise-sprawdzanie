@@ -17,3 +17,26 @@ mc-triage-client --pin XXXX-XXXX --save-copy -o moj_raport.json
 
 ## Prywatność
 Szczegóły tego, co jest zbierane i czego klient nigdy nie dotyka, opisuje [PRIVACY.md](PRIVACY.md).
+
+## Diagnostyka kompletności (wydanie v1.3.2)
+
+Format API nadal ma `schema_version: "1.0"`. W istniejącej sekcji
+`collector_diagnostics` klient raportuje także niepełne odczyty:
+- Linux: `linux.proc.<PID>.status`, `.environment`, `.maps`, `.fds`
+  i `linux.proc_mem_openers`;
+- Windows: `windows.memory` podaje liczbę procesów, których nie udało się otworzyć;
+- obie platformy: `process.identity.<PID>` rozróżnia proces o potwierdzonej
+  tożsamości od procesu zakończonego, zmienionego lub niedostępnego. Korelacja
+  migawek i jcmd nie zakładają już, że sam PID wystarcza.
+
+Puste listy, `tracer_pid: 0` i brak pól opcjonalnych przy statusie innym
+niż `ok` są wartościami zgodności schematu, a nie potwierdzeniem braku
+artefaktów. Dane częściowe pozostają dostępne do ręcznej oceny. Backend
+w obecnej wersji wyświetla diagnostykę; jego automatyczna punktacja nie jest
+zmieniana przez ten klient.
+
+Testy regresji używają syntetycznych przypadków odczytu, tożsamości procesu,
+połączeń oraz klasyfikacji jednolitych obszarów wykonywalnych. Prawdziwy
+HotSpot/OpenJ9, Windows 10/11 i dystrybucje Linux wymagają osobnych testów
+na zgodnych maszynach testowych. Samo wystąpienie pamięci wykonywalnej JVM
+nie stanowi dowodu oszustwa.

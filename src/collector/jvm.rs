@@ -19,6 +19,8 @@ pub struct RawJavaProcess {
     pub process_name: String,
     pub exe_path: Option<PathBuf>,
     pub start_time_utc: Option<DateTime<Utc>>,
+    /// Stable, OS-specific process creation identifier; never serialized.
+    pub start_identity: Option<u64>,
     pub raw_cmdline: Option<String>,
 }
 

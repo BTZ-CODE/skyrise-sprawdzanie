@@ -69,11 +69,23 @@ pub fn enumerate_java_processes() -> Result<Vec<RawJavaProcess>, String> {
             process_name,
             exe_path,
             start_time_utc,
+            start_identity: start_time_utc.and_then(start_identity),
             raw_cmdline,
         });
     }
 
     Ok(out)
+}
+
+fn start_identity(time: DateTime<Utc>) -> Option<u64> {
+    time.timestamp_nanos_opt()
+        .and_then(|n| u64::try_from(n).ok())
+}
+
+pub fn process_start_identity(pid: u32) -> Option<u64> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let _guard = OwnedHandle(handle);
+    query_start_time_from_handle(handle).and_then(start_identity)
 }
 
 fn query_exe_path_for_pid(pid: u32) -> Option<PathBuf> {

@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
+use std::io;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -20,15 +21,18 @@ pub fn inspect_process_fds(
     pid: u32,
     process_start_utc: Option<DateTime<Utc>>,
     maps_content: Option<&str>,
-) -> Vec<LinuxFdEntry> {
+) -> io::Result<(Vec<LinuxFdEntry>, usize)> {
     let fd_dir = Path::new("/proc").join(pid.to_string()).join("fd");
-    let Ok(entries) = fs::read_dir(&fd_dir) else {
-        return Vec::new();
-    };
+    let entries = fs::read_dir(&fd_dir)?;
+    let mut skipped = 0;
     let exec_targets = maps_content.map(parse_executable_map_targets);
 
     let mut out = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            skipped += 1;
+            continue;
+        };
         let Some(fd) = entry
             .file_name()
             .to_str()
@@ -38,6 +42,7 @@ pub fn inspect_process_fds(
         };
         let fd_path = entry.path();
         let Ok(target_path) = fs::read_link(&fd_path) else {
+            skipped += 1;
             continue;
         };
         let target = target_path.to_string_lossy().into_owned();
@@ -88,16 +93,16 @@ pub fn inspect_process_fds(
     }
 
     out.sort_by_key(|e| e.fd);
-    out
+    Ok((out, skipped))
 }
 
-pub fn read_process_maps(pid: u32) -> Option<String> {
+pub fn read_process_maps(pid: u32) -> io::Result<String> {
     let maps_path = Path::new("/proc").join(pid.to_string()).join("maps");
-    fs::read_to_string(maps_path).ok()
+    fs::read_to_string(maps_path)
 }
 
 pub fn inspect_process_maps(pid: u32, jre_root: Option<&str>) -> Vec<String> {
-    let Some(content) = read_process_maps(pid) else {
+    let Ok(content) = read_process_maps(pid) else {
         return Vec::new();
     };
     parse_unusual_maps(&content, jre_root)
@@ -222,12 +227,12 @@ pub fn parse_jdwp_maps(content: &str) -> Vec<String> {
     found.into_iter().collect()
 }
 
-pub fn find_foreign_mem_openers(
-    java_pids: &HashSet<u32>,
-) -> HashMap<u32, Vec<LinuxForeignMemOpener>> {
+type MemOpenersByPid = HashMap<u32, Vec<LinuxForeignMemOpener>>;
+
+pub fn find_foreign_mem_openers(java_pids: &HashSet<u32>) -> io::Result<(MemOpenersByPid, usize)> {
     let mut result: HashMap<u32, Vec<LinuxForeignMemOpener>> = HashMap::new();
     if java_pids.is_empty() {
-        return result;
+        return Ok((result, 0));
     }
 
     let targets: HashMap<String, u32> = java_pids
@@ -236,11 +241,14 @@ pub fn find_foreign_mem_openers(
         .collect();
 
     let self_pid = std::process::id();
-    let Ok(proc_entries) = fs::read_dir("/proc") else {
-        return result;
-    };
+    let proc_entries = fs::read_dir("/proc")?;
+    let mut skipped = 0;
 
-    for entry in proc_entries.flatten() {
+    for entry in proc_entries {
+        let Ok(entry) = entry else {
+            skipped += 1;
+            continue;
+        };
         let Some(other_pid) = entry
             .file_name()
             .to_str()
@@ -254,11 +262,16 @@ pub fn find_foreign_mem_openers(
 
         let fd_dir = entry.path().join("fd");
         let Ok(fds) = fs::read_dir(fd_dir) else {
+            skipped += 1;
             continue;
         };
 
         let mut cached_cmd: Option<Option<String>> = None;
-        for fd_entry in fds.flatten() {
+        for fd_entry in fds {
+            let Ok(fd_entry) = fd_entry else {
+                skipped += 1;
+                continue;
+            };
             let Some(fd) = fd_entry
                 .file_name()
                 .to_str()
@@ -267,6 +280,7 @@ pub fn find_foreign_mem_openers(
                 continue;
             };
             let Ok(link) = fs::read_link(fd_entry.path()) else {
+                skipped += 1;
                 continue;
             };
             let link_str = link.to_string_lossy();
@@ -286,7 +300,7 @@ pub fn find_foreign_mem_openers(
         }
     }
 
-    result
+    Ok((result, skipped))
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use chrono::Duration;
@@ -95,6 +96,7 @@ pub fn enumerate_java_processes() -> Result<Vec<RawJavaProcess>, String> {
             process_name,
             exe_path,
             start_time_utc,
+            start_identity: stat_info.as_ref().map(|st| st.start_time_ticks),
             raw_cmdline,
         });
     }
@@ -107,23 +109,32 @@ pub fn read_cmdline_redacted(pid: u32) -> Option<String> {
     parse_cmdline_bytes(&bytes)
 }
 
-pub fn read_tracer_pid(pid: u32) -> Option<u32> {
-    let content =
-        fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("status")).ok()?;
+pub fn process_start_identity(pid: u32) -> Option<u64> {
+    let content = fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("stat")).ok()?;
+    parse_proc_stat(&content).map(|stat| stat.start_time_ticks)
+}
+
+pub fn read_tracer_pid(pid: u32) -> io::Result<u32> {
+    let content = fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("status"))?;
     parse_status_tracer_pid(&content)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Brak poprawnego TracerPid"))
 }
 
-pub fn read_ld_env_vars(pid: u32) -> (Option<String>, Option<String>) {
-    let Ok(bytes) = fs::read(Path::new("/proc").join(pid.to_string()).join("environ")) else {
-        return (None, None);
-    };
-    parse_environ_ld_vars(&bytes)
+pub struct ProcessEnvironment {
+    pub ld_preload: Option<String>,
+    pub ld_library_path: Option<String>,
+    pub java_vars: Option<JavaEnvVars>,
 }
 
-pub fn read_java_env_vars(pid: u32) -> Option<JavaEnvVars> {
-    let bytes = fs::read(Path::new("/proc").join(pid.to_string()).join("environ")).ok()?;
-    let vars = parse_environ_java_vars(&bytes);
-    (!vars.is_empty()).then_some(vars)
+pub fn read_process_environment(pid: u32) -> io::Result<ProcessEnvironment> {
+    let bytes = fs::read(Path::new("/proc").join(pid.to_string()).join("environ"))?;
+    let (ld_preload, ld_library_path) = parse_environ_ld_vars(&bytes);
+    let java_vars = parse_environ_java_vars(&bytes);
+    Ok(ProcessEnvironment {
+        ld_preload,
+        ld_library_path,
+        java_vars: (!java_vars.is_empty()).then_some(java_vars),
+    })
 }
 
 pub fn parse_cmdline_bytes(raw: &[u8]) -> Option<String> {
