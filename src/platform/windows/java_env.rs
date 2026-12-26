@@ -138,8 +138,8 @@ fn read_process_env_block_utf16(pid: u32) -> Option<Vec<u16>> {
 
         let valid_bytes = bytes_read & !1;
         let mut hit_double_nul = false;
-        for pair in chunk[..valid_bytes].chunks_exact(2) {
-            let u = u16::from_le_bytes([pair[0], pair[1]]);
+        for &pair in chunk[..valid_bytes].as_chunks::<2>().0 {
+            let u = u16::from_le_bytes(pair);
             units.push(u);
             if u == 0 {
                 if prev_was_nul || units.len() == 1 {
@@ -327,8 +327,11 @@ fn reg_read_env_string(hkey: HKEY, name: &str) -> Option<String> {
     }
 
     let units: Vec<u16> = buf[..size as usize]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
         .collect();
     let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
     let val = String::from_utf16_lossy(&units[..end]);

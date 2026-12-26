@@ -39,6 +39,8 @@ unsafe extern "system" {
 
 #[derive(Debug, Default)]
 pub struct MemoryScanResult {
+    /// Number of enumerated Java processes that could not be opened.
+    pub unavailable_processes: usize,
     pub unbacked_threads: Vec<UnbackedThreadInfo>,
     pub unbacked_exec_allocations: Vec<UnbackedExecAllocation>,
     pub private_exec_region_count: u32,
@@ -71,6 +73,8 @@ pub fn inspect_java_memory(java_pids: &HashSet<u32>) -> Result<MemoryScanResult,
             unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) }
         {
             proc_handles.insert(pid, OwnedHandle(h));
+        } else {
+            res.unavailable_processes += 1;
         }
     }
 
@@ -402,6 +406,17 @@ mod tests {
         assert!(parse_pe_header(&bad).is_none());
 
         assert!(parse_pe_header(&[0u8; 4096]).is_none());
+    }
+
+    #[test]
+    fn uniform_executable_regions_are_not_decisive_without_a_pe_header() {
+        for protection in ["RX", "RWX", "X"] {
+            assert!(!should_report_allocation(
+                false,
+                4_194_304,
+                &[protection.to_owned()]
+            ));
+        }
     }
 
     #[test]

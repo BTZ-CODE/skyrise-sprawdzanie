@@ -2,15 +2,21 @@ use std::collections::{HashMap, HashSet};
 
 use crate::schema::TcpConnectionEntry;
 
-fn conn_key(c: &TcpConnectionEntry) -> (u32, u16, &str, u16) {
-    (c.pid, c.local_port, c.remote_addr.as_str(), c.remote_port)
+fn conn_key(c: &TcpConnectionEntry) -> (u32, &str, u16, &str, u16) {
+    (
+        c.pid,
+        c.local_addr.as_str(),
+        c.local_port,
+        c.remote_addr.as_str(),
+        c.remote_port,
+    )
 }
 
 pub fn find_retained_connections(
     t0: &[TcpConnectionEntry],
     t1: &[TcpConnectionEntry],
 ) -> Vec<TcpConnectionEntry> {
-    let t0_established: HashSet<(u32, u16, &str, u16)> = t0
+    let t0_established: HashSet<(u32, &str, u16, &str, u16)> = t0
         .iter()
         .filter(|c| c.state == "ESTABLISHED")
         .map(conn_key)
@@ -37,7 +43,7 @@ pub fn find_non443_established(
         if primary_pid.is_some_and(|p| p == c.pid) {
             continue;
         }
-        let key = (c.pid, c.local_port, c.remote_addr.clone(), c.remote_port);
+        let key = conn_key(c);
         if seen.insert(key) {
             out.push(c.clone());
         }
@@ -107,6 +113,14 @@ mod tests {
         assert_eq!(retained.len(), 1);
         assert_eq!(retained[0].pid, 100);
         assert_eq!(retained[0].local_port, 50001);
+    }
+
+    #[test]
+    fn different_local_addresses_are_not_the_same_connection() {
+        let first = conn(1, 1234, "192.0.2.1", 25565, "ESTABLISHED");
+        let mut second = first.clone();
+        second.local_addr = "192.168.1.11".to_string();
+        assert!(find_retained_connections(&[first], &[second]).is_empty());
     }
 
     #[test]

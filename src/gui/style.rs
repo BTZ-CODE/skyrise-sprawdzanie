@@ -46,8 +46,8 @@ pub fn configure_visuals(ctx: &egui::Context) {
     visuals.panel_fill = Color32::TRANSPARENT;
     visuals.window_stroke = Stroke::NONE;
     visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(59, 130, 246, 95);
-    visuals.selection.stroke = Stroke::new(1.0, ACCENT_FOCUS);
-    visuals.text_cursor.stroke = Stroke::new(2.0, ACCENT_FOCUS);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_FOCUS);
+    visuals.text_cursor.stroke = Stroke::new(2.0_f32, ACCENT_FOCUS);
     visuals.override_text_color = Some(TEXT_PRIMARY);
     ctx.set_visuals(visuals);
 }
@@ -270,7 +270,7 @@ pub fn primary_gradient_button(ui: &mut Ui, label: &str, size: Vec2, enabled: bo
             rect,
             CornerRadius::same(10),
             Stroke::new(
-                1.0,
+                1.0_f32,
                 Color32::from_rgba_unmultiplied(
                     147,
                     197,
@@ -296,7 +296,7 @@ pub fn primary_gradient_button(ui: &mut Ui, label: &str, size: Vec2, enabled: bo
         painter.rect_stroke(
             rect,
             CornerRadius::same(10),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(59, 130, 246, 35)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(59, 130, 246, 35)),
             StrokeKind::Inside,
         );
         painter.text(
@@ -338,7 +338,7 @@ pub fn secondary_button(ui: &mut Ui, label: &str, size: Vec2) -> Response {
     painter.rect_stroke(
         rect,
         CornerRadius::same(9),
-        Stroke::new(1.0, border),
+        Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     );
     painter.text(
@@ -373,7 +373,7 @@ pub fn danger_button(ui: &mut Ui, label: &str, size: Vec2) -> Response {
     painter.rect_stroke(
         rect,
         CornerRadius::same(8),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(252, 165, 165, 75)),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(252, 165, 165, 75)),
         StrokeKind::Inside,
     );
     painter.text(
@@ -405,13 +405,13 @@ pub fn paint_success_badge(painter: &egui::Painter, center: Pos2) {
         20.0,
         Color32::from_rgba_unmultiplied(22, 163, 74, 52),
     );
-    painter.circle_stroke(center, 20.0, Stroke::new(1.6, SUCCESS_GREEN));
+    painter.circle_stroke(center, 20.0, Stroke::new(1.6_f32, SUCCESS_GREEN));
 
     // Crisp checkmark
     let p1 = Pos2::new(center.x - 7.5, center.y + 0.5);
     let p2 = Pos2::new(center.x - 2.0, center.y + 6.0);
     let p3 = Pos2::new(center.x + 8.5, center.y - 5.5);
-    let stroke = Stroke::new(2.8, SUCCESS_GREEN);
+    let stroke = Stroke::new(2.8_f32, SUCCESS_GREEN);
     painter.line_segment([p1, p2], stroke);
     painter.line_segment([p2, p3], stroke);
 }
@@ -426,7 +426,7 @@ pub fn paint_error_badge(painter: &egui::Painter, center: Pos2) {
     painter.circle_stroke(
         center,
         14.0,
-        Stroke::new(1.5, Color32::from_rgba_unmultiplied(248, 113, 113, 210)),
+        Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(248, 113, 113, 210)),
     );
     // Exclamation mark
     painter.line_segment(
@@ -434,7 +434,7 @@ pub fn paint_error_badge(painter: &egui::Painter, center: Pos2) {
             Pos2::new(center.x, center.y - 6.0),
             Pos2::new(center.x, center.y + 1.5),
         ],
-        Stroke::new(2.2, ERROR_SOFT),
+        Stroke::new(2.2_f32, ERROR_SOFT),
     );
     painter.circle_filled(Pos2::new(center.x, center.y + 5.5), 1.4, ERROR_SOFT);
 }
@@ -449,7 +449,7 @@ pub fn paint_progress_bar(painter: &egui::Painter, rect: Rect, progress: f32, ti
     painter.rect_stroke(
         rect,
         corner,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(59, 130, 246, 55)),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(59, 130, 246, 55)),
         StrokeKind::Inside,
     );
 

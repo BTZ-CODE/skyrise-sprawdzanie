@@ -84,6 +84,27 @@ pub fn enumerate_java_processes() -> Result<Vec<RawJavaProcess>, String> {
     }
 }
 
+/// Compare creation identity, not only the numeric PID, before correlating observations.
+pub fn process_start_identity(pid: u32) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        windows::process::process_start_identity(pid)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::process::process_start_identity(pid)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+pub fn same_process_identity(initial: Option<u64>, current: Option<u64>) -> bool {
+    initial.is_some() && initial == current
+}
+
 pub fn collect_pre_jcmd_snapshot(
     java_pids: &HashSet<u32>,
     diagnostics: &mut Vec<CollectorDiagnostic>,
@@ -233,15 +254,24 @@ pub fn collect_os_artifacts(
             Ok(mem) => {
                 let threads = mem.unbacked_threads.len();
                 let allocs = mem.unbacked_exec_allocations.len();
+                let unavailable = mem.unavailable_processes;
                 win.unbacked_threads = mem.unbacked_threads;
                 win.unbacked_exec_allocations = mem.unbacked_exec_allocations;
                 win.private_exec_region_count = mem.private_exec_region_count;
                 win.private_rwx_total_bytes = mem.private_rwx_total_bytes;
                 diagnostics.push(CollectorDiagnostic {
                     module: "windows.memory".to_string(),
-                    status: CollectorStatus::Ok,
+                    status: if unavailable > 0 {
+                        CollectorStatus::Unavailable
+                    } else if java_pids.is_empty() {
+                        CollectorStatus::NotApplicable
+                    } else {
+                        CollectorStatus::Ok
+                    },
                     duration_ms: t.elapsed().as_millis() as u64,
-                    detail: Some(format!("wątki: {threads}, alokacje: {allocs}")),
+                    detail: Some(format!(
+                        "wątki: {threads}, alokacje: {allocs}, niedostępne procesy: {unavailable}"
+                    )),
                 });
             }
             Err(err) => diagnostics.push(CollectorDiagnostic {
@@ -435,5 +465,19 @@ pub fn collect_os_artifacts(
     {
         let _ = (java_pids, java_meta, game_dirs, pre_jcmd, diagnostics);
         (OsArtifacts::Unsupported, HashMap::new())
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::same_process_identity;
+
+    #[test]
+    fn matches_only_verified_creation_identity() {
+        assert!(same_process_identity(Some(10), Some(10)));
+        assert!(!same_process_identity(Some(10), Some(11)));
+        assert!(!same_process_identity(Some(10), None));
+        assert!(!same_process_identity(None, Some(10)));
+        assert!(!same_process_identity(None, None));
     }
 }

@@ -208,6 +208,8 @@ where
     };
 
     let java_pids: HashSet<u32> = raw_java.iter().map(|p| p.pid).collect();
+    let process_identities: HashMap<u32, Option<u64>> =
+        raw_java.iter().map(|p| (p.pid, p.start_identity)).collect();
 
     let mut pre_jcmd = platform::collect_pre_jcmd_snapshot(&java_pids, &mut diagnostics);
 
@@ -264,13 +266,20 @@ where
         srv_targets.sort();
         srv_targets.dedup();
 
+        let dns_complete = sys_dns.status == schema::DnsLookupStatus::Ok
+            && pub_dns.status == schema::DnsLookupStatus::Ok;
         net.client_dns_system = sys_dns;
         net.client_dns_public = pub_dns;
         diagnostics.push(CollectorDiagnostic {
             module: "network.dns".to_string(),
-            status: CollectorStatus::Ok,
+            status: if dns_complete {
+                CollectorStatus::Ok
+            } else {
+                CollectorStatus::Unavailable
+            },
             duration_ms: t_dns.elapsed().as_millis() as u64,
-            detail: None,
+            detail: (!dns_complete)
+                .then(|| "Niepełna odpowiedź DNS; sprawdź statusy resolverów".to_string()),
         });
 
         let t_hosts = Instant::now();
@@ -377,14 +386,53 @@ where
 
     on_progress(6, COLLECT_STEPS, "Inspekcja JVM przez jcmd...");
     let t_jcmd = Instant::now();
+    let mut jcmd_complete = true;
     for instance in &mut jvm_instances {
-        jvm::run_jcmd_for_instance(instance, enable_jcmd).await;
+        let stable = platform::same_process_identity(
+            process_identities.get(&instance.pid).copied().flatten(),
+            platform::process_start_identity(instance.pid),
+        );
+        // Never attach diagnostic tooling to a recycled or unverified PID.
+        jvm::run_jcmd_for_instance(instance, enable_jcmd && stable).await;
+        if enable_jcmd && !stable {
+            jcmd_complete = false;
+            diagnostics.push(CollectorDiagnostic {
+                module: format!("jvm.jcmd.{}", instance.pid),
+                status: CollectorStatus::Unavailable,
+                duration_ms: 0,
+                detail: Some(
+                    "Nie można potwierdzić tożsamości procesu; pominięto jcmd".to_string(),
+                ),
+            });
+        } else if enable_jcmd
+            && !instance
+                .jcmd
+                .as_ref()
+                .is_some_and(|j| j.status == schema::JcmdStatus::Ok)
+        {
+            jcmd_complete = false;
+            diagnostics.push(CollectorDiagnostic {
+                module: format!("jvm.jcmd.{}", instance.pid),
+                status: CollectorStatus::Unavailable,
+                duration_ms: 0,
+                detail: instance
+                    .jcmd
+                    .as_ref()
+                    .map(|j| format!("Stan: {:?}", j.status)),
+            });
+        }
     }
     diagnostics.push(CollectorDiagnostic {
         module: "jvm.jcmd".to_string(),
-        status: CollectorStatus::Ok,
+        status: if !enable_jcmd || jvm_instances.is_empty() {
+            CollectorStatus::NotApplicable
+        } else if jcmd_complete {
+            CollectorStatus::Ok
+        } else {
+            CollectorStatus::Unavailable
+        },
         duration_ms: t_jcmd.elapsed().as_millis() as u64,
-        detail: None,
+        detail: (!jcmd_complete).then(|| "Niepełny odczyt JVM".to_string()),
     });
 
     on_progress(
@@ -413,15 +461,38 @@ where
         }
     }
 
-    net.retained_connections =
-        network::find_retained_connections(&net.snapshot_t0, &net.snapshot_t1);
+    // Keep raw snapshots intact, but do not infer continuity for a PID that
+    // exited, changed identity or could not be verified.
+    let stable_pids: HashSet<u32> = process_identities.iter().filter_map(|(&pid, &initial)| {
+        let stable = platform::same_process_identity(initial, platform::process_start_identity(pid));
+        diagnostics.push(CollectorDiagnostic {
+            module: format!("process.identity.{pid}"),
+            status: if stable { CollectorStatus::Ok } else { CollectorStatus::Unavailable },
+            duration_ms: 0,
+            detail: (!stable).then(|| "Proces zakończony lub jego tożsamość jest niepewna; nie koreluj migawek po PID".to_string()),
+        });
+        stable.then_some(pid)
+    }).collect();
+    let stable_t0: Vec<_> = net
+        .snapshot_t0
+        .iter()
+        .filter(|c| stable_pids.contains(&c.pid))
+        .cloned()
+        .collect();
+    let stable_t1: Vec<_> = net
+        .snapshot_t1
+        .iter()
+        .filter(|c| stable_pids.contains(&c.pid))
+        .cloned()
+        .collect();
+    net.retained_connections = network::find_retained_connections(&stable_t0, &stable_t1);
     if !net.retained_connections.is_empty() {
         network::attach_resolved_domains(&mut net.retained_connections, &dns_cache_ip_map);
     }
     let primary_pid =
         network::pick_primary_candidate_pid(&net.retained_connections, &known_target_ips);
     net.other_java_non443_connections =
-        network::find_non443_established(&net.snapshot_t0, &net.snapshot_t1, primary_pid);
+        network::find_non443_established(&stable_t0, &stable_t1, primary_pid);
 
     let finished = Utc::now();
 

@@ -198,7 +198,7 @@ impl SkyriseApp {
                 Pos2::new(bar_rect.left() + 14.0, bar_rect.bottom()),
                 Pos2::new(bar_rect.right() - 14.0, bar_rect.bottom()),
             ],
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(96, 165, 250, 24)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(96, 165, 250, 24)),
         );
 
         // Left branding: tracked SKYRISE + version with clean left margin
@@ -240,7 +240,7 @@ impl SkyriseApp {
                 Pos2::new(min_rect.center().x - 5.0, min_rect.center().y + 0.5),
                 Pos2::new(min_rect.center().x + 5.0, min_rect.center().y + 0.5),
             ],
-            Stroke::new(1.5, min_color),
+            Stroke::new(1.5_f32, min_color),
         );
         if min_resp.clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
@@ -266,11 +266,11 @@ impl SkyriseApp {
         let d = 4.2;
         painter.line_segment(
             [Pos2::new(cx - d, cy - d), Pos2::new(cx + d, cy + d)],
-            Stroke::new(1.5, close_color),
+            Stroke::new(1.5_f32, close_color),
         );
         painter.line_segment(
             [Pos2::new(cx + d, cy - d), Pos2::new(cx - d, cy + d)],
-            Stroke::new(1.5, close_color),
+            Stroke::new(1.5_f32, close_color),
         );
         if close_resp.clicked() {
             self.handle_close_request(ctx);
@@ -332,7 +332,7 @@ impl SkyriseApp {
                 painter.rect_stroke(
                     box_rect,
                     CornerRadius::same(12),
-                    Stroke::new(1.5, border_color),
+                    Stroke::new(1.5_f32, border_color),
                     StrokeKind::Inside,
                 );
 
@@ -534,7 +534,7 @@ impl SkyriseApp {
                         painter.rect_stroke(
                             card_rect,
                             CornerRadius::same(11),
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(239, 68, 68, 95)),
+                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(239, 68, 68, 95)),
                             StrokeKind::Inside,
                         );
 
@@ -657,7 +657,7 @@ impl SkyriseApp {
                     painter.rect_stroke(
                         pill_rect,
                         CornerRadius::same(17),
-                        Stroke::new(1.0, pill_border),
+                        Stroke::new(1.0_f32, pill_border),
                         StrokeKind::Inside,
                     );
                     painter.text(
@@ -718,7 +718,7 @@ impl SkyriseApp {
                     painter.rect_stroke(
                         card_rect,
                         CornerRadius::same(12),
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(239, 68, 68, 95)),
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(239, 68, 68, 95)),
                         StrokeKind::Inside,
                     );
 
@@ -832,7 +832,7 @@ impl eframe::App for SkyriseApp {
                 ui.painter().rect_stroke(
                     window_rect.shrink(0.5),
                     rounding,
-                    Stroke::new(1.0, style::window_border_color()),
+                    Stroke::new(1.0_f32, style::window_border_color()),
                     StrokeKind::Inside,
                 );
 
@@ -891,7 +891,7 @@ fn render_footer_links(ui: &mut Ui, ctx: &egui::Context, content_rect: Rect) {
     let privacy_resp = ui.interact(privacy_rect, Id::new("footer_link_privacy"), Sense::click());
 
     let painter = ui.painter();
-    let underline_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(96, 165, 250, 170));
+    let underline_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(96, 165, 250, 170));
     let underline_y = footer_y + text_h * 0.5 + 0.5;
 
     let github_color = if github_resp.hovered() {

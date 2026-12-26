@@ -223,7 +223,7 @@ pub fn query_tampering_events() -> (Vec<WindowsEventEntry>, Vec<CollectorDiagnos
         }
     }
 
-    entries.sort_by(|a, b| b.timestamp_utc.cmp(&a.timestamp_utc));
+    entries.sort_by_key(|a| std::cmp::Reverse(a.timestamp_utc));
     (entries, diagnostics)
 }
 
@@ -276,7 +276,7 @@ pub fn query_usb_events() -> (Vec<WindowsEventEntry>, Vec<CollectorDiagnostic>) 
         }
     }
 
-    entries.sort_by(|a, b| b.timestamp_utc.cmp(&a.timestamp_utc));
+    entries.sort_by_key(|a| std::cmp::Reverse(a.timestamp_utc));
     (entries, diagnostics)
 }
 
