@@ -4,7 +4,8 @@ version = "0.3.1"
 edition = "2024"
 rust-version = "1.89"
 description = "Read-only, transparent user-mode Minecraft triage collector (Windows + Linux)"
-license = "MIT OR Apache-2.0"
+authors = ["Balthasar Nowak"]
+license-file = "LICENSE"
 
 [lib]
 name = "skyrise_sprawdzanie"

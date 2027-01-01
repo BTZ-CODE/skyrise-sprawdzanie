@@ -1,0 +1,78 @@
+SkyRise Sprawdzanie — Licencja do użytku własnego 1.0
+(SkyRise Personal Use License 1.0)
+
+Copyright (c) 2026–2027 Balthasar Nowak.
+Wszelkie prawa zastrzeżone, z wyjątkiem uprawnień wyraźnie przyznanych poniżej.
+
+1. Zakres
+
+Licencja dotyczy kodu źródłowego, skompilowanych plików i dokumentacji
+SkyRise Sprawdzanie (dalej „Oprogramowanie”) udostępnianych na tych
+warunkach, w zakresie, w jakim Balthasar Nowak jest uprawniony do
+udzielenia licencji.
+
+2. Dozwolony użytek
+
+Autor udziela niewyłącznej, nieodpłatnej, niezbywalnej licencji na
+pobieranie Oprogramowania, przeglądanie kodu źródłowego, sporządzanie
+kopii na własne potrzeby, kompilowanie, uruchamianie i modyfikowanie
+Oprogramowania wyłącznie na własny, niekomercyjny użytek, pod warunkiem
+przestrzegania niniejszej licencji. Można udostępniać odnośniki do
+oficjalnego repozytorium i oficjalnych wydań, bez ponownego hostowania
+ich zawartości.
+
+3. Autorstwo
+
+W każdej dozwolonej kopii, również zmodyfikowanej, należy zachować
+niniejszą licencję, informację o prawach autorskich Balthasara Nowaka
+oraz inne istniejące informacje o autorstwie i prawach osób trzecich.
+Nie wolno przedstawiać oryginalnego kodu jako własnego ani sugerować
+poparcia lub współpracy z autorem bez jego zgody.
+
+4. Ograniczenia
+
+Bez uprzedniej pisemnej zgody uprawnionego nie wolno:
+- rozpowszechniać ani publikować Oprogramowania lub jego istotnych
+  fragmentów w postaci źródłowej, skompilowanej lub zmodyfikowanej,
+  z wyjątkiem uprawnień opisanych w pkt 6;
+- sprzedawać, sublicencjonować, wynajmować ani wykorzystywać
+  Oprogramowania lub jego pochodnych komercyjnie;
+- udostępniać Oprogramowania innym jako osobnego produktu, płatnej
+  lub bezpłatnej usługi, publicznego skanera lub elementu usługi
+  oferowanej osobom trzecim, poza udostępnianiem oficjalnych linków;
+- usuwać lub zmieniać informacji o prawach autorskich i licencji.
+
+Wszystkie prawa nieprzyznane wyraźnie w tej licencji są zastrzeżone.
+
+5. Komponenty osób trzecich i wcześniejsze uprawnienia
+
+Licencja nie zmienia warunków odrębnych licencji komponentów osób
+trzecich ani praw, które zostały skutecznie przyznane na wcześniejszych
+warunkach. W szczególności wcześniejsze wersje repozytorium zawierały
+deklarację MIT OR Apache-2.0 w Cargo.toml. Niniejsza licencja nie
+unieważnia wstecz praw uzyskanych na podstawie tych deklaracji lub
+innych wcześniejszych licencji. Do części Oprogramowania, dla których
+obowiązuje odrębna licencja, stosuje się jej warunki.
+
+6. GitHub i prawa ustawowe
+
+Ograniczenia tej licencji nie naruszają uprawnień do przeglądania
+i forkowania publicznego repozytorium w ramach funkcji GitHub, które
+wynikają z obowiązujących warunków świadczenia usług GitHub. Nie
+ograniczają również uprawnień wynikających z bezwzględnie obowiązujących
+przepisów prawa.
+
+7. Odpowiedzialność
+
+Oprogramowanie jest udostępniane w stanie, w jakim się znajduje,
+bez gwarancji, w zakresie dopuszczonym przez właściwe prawo. Żadne
+postanowienie nie wyłącza odpowiedzialności, której nie można
+wyłączyć na podstawie obowiązujących przepisów.
+
+8. Kontakt i dodatkowy zakres licencji
+
+W sprawie zgody na inne wykorzystanie Oprogramowania należy
+skontaktować się z Balthasarem Nowakiem przez oficjalne repozytorium:
+https://github.com/BTZ-CODE/skyrise-sprawdzanie
+
+Data wprowadzenia niniejszej licencji: 1 stycznia 2027 r.

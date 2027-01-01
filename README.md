@@ -1,6 +1,10 @@
 # Skyrise Sprawdzanie
 
-Otwartoźródłowy, mało inwazyjny kolektor read-only (Windows 10/11 + Linux) do sprawdzania graczy Minecrafta (SS / sprawdzanie). Zbiera wyłącznie surowe fakty techniczne bez lokalnej logiki werdyktu.
+Mało inwazyjny kolektor read-only z publicznie dostępnym kodem źródłowym (Windows 10/11 + Linux) do sprawdzania graczy Minecrafta (SS / sprawdzanie). Zbiera wyłącznie surowe fakty techniczne bez lokalnej logiki werdyktu.
+
+## Licencja
+
+**Autor: Balthasar Nowak.** © 2026–2027. Kod jest dostępny na warunkach [Licencji do użytku własnego 1.0](LICENSE) (source-available, nie licencja open source). Dozwolony jest własny, niekomercyjny użytek i prywatne modyfikacje z zachowaniem autorstwa. Rozpowszechnianie, sprzedaż i udostępnianie jako usługi wymagają odrębnej zgody, z wyjątkami określonymi w licencji. Warunki nie cofają skutecznie przyznanych praw do starszych wersji ani licencji zależności.
 
 ## Użycie
 
